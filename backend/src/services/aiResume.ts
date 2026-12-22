@@ -12,6 +12,21 @@ type AiResponse = {
   extraction: ExtractedProfile;
 };
 
+export class ResumeAiProcessingError extends Error {
+  constructor(
+    readonly code: string,
+    readonly details: {
+      providerStatus?: number;
+      providerContentType?: string;
+      responseBytes?: number;
+      providerReadError?: 'abort' | 'type_error' | 'other';
+    } = {},
+  ) {
+    super(code);
+    this.name = 'ResumeAiProcessingError';
+  }
+}
+
 const emptyExtraction: ExtractedProfile = {
   fullName: '',
   headline: '',
@@ -21,6 +36,8 @@ const emptyExtraction: ExtractedProfile = {
   projects: [],
   certifications: [],
 };
+
+const aiRequestTimeoutMs = 90_000;
 
 function parseJson(content: string): AiResponse {
   const normalized = content
@@ -105,6 +122,17 @@ function parseJson(content: string): AiResponse {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function safeContentType(response: Response) {
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  return contentType && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/.test(contentType)
+    ? contentType
+    : 'unknown';
+}
+
 function sanitizeHeadline(headline: string) {
   const value = headline.trim();
   const containsEmail = /[^\s@]+@[^\s@]+\.[^\s@]+/i.test(value);
@@ -166,20 +194,19 @@ export async function classifyAndExtractResume(
   }
 
   const aiText = prepareResumeTextForAi(text);
-  const response = await fetch(
-    'https://openrouter.ai/api/v1/chat/completions',
-    {
+  const requestSignal = AbortSignal.timeout(aiRequestTimeoutMs);
+  let response: Response;
+  try {
+    response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
       method: 'POST',
-
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
         'X-Title': 'CareerNova',
       },
-
+      signal: requestSignal,
       body: JSON.stringify({
         model: 'openrouter/free',
-
         messages: [
           {
             role: 'system',
@@ -199,7 +226,6 @@ export async function classifyAndExtractResume(
                 'Return only the required JSON. Do not provide explanations, reasoning, Markdown, or repeated resume text.',
               ].join(' '),
           },
-
           {
             role: 'user',
             content: aiText,
@@ -208,32 +234,75 @@ export async function classifyAndExtractResume(
 
         temperature: 0,
       }),
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+      throw new ResumeAiProcessingError('openrouter_timeout');
     }
-  );
+    throw new ResumeAiProcessingError('openrouter_network_error');
+  }
 
+  const providerContentType = safeContentType(response);
   if (!response.ok) {
-    const errorText = await response.text();
-
-    throw new Error(
-      `OpenRouter request failed (${response.status}): ${errorText}`
-    );
+    throw new ResumeAiProcessingError(`openrouter_http_${response.status}`, {
+      providerStatus: response.status,
+      providerContentType,
+    });
   }
 
-  const data = (await response.json()) as {
-    choices?: Array<{
-      message?: {
-        content?: string;
-      };
-    }>;
-  };
-
-  const content = data.choices?.[0]?.message?.content;
-
-  if (!content) {
-    throw new Error('OpenRouter returned an empty response.');
+  let responseBody: string;
+  try {
+    responseBody = await response.text();
+  } catch (error) {
+    if (requestSignal.aborted) {
+      throw new ResumeAiProcessingError('openrouter_timeout');
+    }
+    throw new ResumeAiProcessingError('openrouter_body_read_failed', {
+      providerStatus: response.status,
+      providerContentType,
+      providerReadError: error instanceof Error && error.name === 'TypeError'
+        ? 'type_error'
+        : error instanceof Error
+          ? 'other'
+          : 'abort',
+    });
+  }
+  if (!responseBody.trim()) {
+    throw new ResumeAiProcessingError('openrouter_empty_body', {
+      providerStatus: response.status,
+      providerContentType,
+    });
   }
 
-  const result = parseJson(content);
+  let data: unknown;
+  try {
+    data = JSON.parse(responseBody) as unknown;
+  } catch {
+    throw new ResumeAiProcessingError('openrouter_invalid_json', {
+      providerStatus: response.status,
+      providerContentType,
+      responseBytes: new TextEncoder().encode(responseBody).byteLength,
+    });
+  }
+  if (!isRecord(data) || !Array.isArray(data.choices)) {
+    throw new ResumeAiProcessingError('openrouter_invalid_response');
+  }
+
+  const firstChoice = data.choices[0];
+  if (!isRecord(firstChoice) || !isRecord(firstChoice.message)) {
+    throw new ResumeAiProcessingError('openrouter_invalid_response');
+  }
+  const content = firstChoice.message.content;
+  if (typeof content !== 'string' || !content.trim()) {
+    throw new ResumeAiProcessingError('openrouter_empty_response');
+  }
+
+  let result: AiResponse;
+  try {
+    result = parseJson(content);
+  } catch {
+    throw new ResumeAiProcessingError('openrouter_invalid_response');
+  }
   return {
     ...result,
     extraction: mergeDeterministicSections(text, result.extraction),

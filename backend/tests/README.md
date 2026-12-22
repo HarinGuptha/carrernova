@@ -1,1 +1,1 @@
-Backend API and service tests belong here.
+Backend API, service, and job-normalization tests belong here. Run them from `backend/` with `npm test`.

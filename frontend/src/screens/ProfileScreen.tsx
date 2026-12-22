@@ -1,22 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ActivityIndicator, Alert, KeyboardAvoidingView, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { signOut } from 'firebase/auth';
-import { auth } from '../config/firebase';
-import { refreshPersonalizedRecommendations, saveCandidatePreferences, saveUserDisplayName } from '../services/profile';
+import type { User } from '@supabase/supabase-js';
+import { logout } from '../services/supabaseAuth';
+import { saveCandidatePreferences, saveUserDisplayName } from '../services/supabaseProfile';
 import type { CandidatePreferences, CandidateProfile } from '../types/profile';
-import { ResumeScreen } from './ResumeScreen';
+import type { ExtractedProfile } from '../types/resume';
 import { colors, radii, shadows } from '../theme';
-import { countryCodes, countryFlag, countryName, domainOptions, experienceOptions, roleOptions, workModeOptions, type PreferenceOption } from '../data/preferenceOptions';
+import { countryCodes, countryFlag, countryName, domainOptions, employmentTypeOptions, experienceOptions, roleOptions, workModeOptions, type PreferenceOption } from '../data/preferenceOptions';
 import { searchLocations, type LocationSuggestion } from '../services/locationSearch';
+import { ResumeScreen } from './ResumeScreen';
 
 type ProfileScreenProps = {
+  user: User;
   profile: CandidateProfile | null;
   isLoading: boolean;
   error: string | null;
   onClose?: () => void;
   onProfileUpdated?: (displayName: string) => void;
+  onReviewedProfileUpdated?: (reviewedProfile: ExtractedProfile) => void;
   onPreferencesUpdated?: (preferences: CandidatePreferences) => void;
-  onRecommendationsRefreshed?: () => void;
+  onRefreshRecommendations?: () => Promise<string>;
 };
 
 const emptyPreferences: CandidatePreferences = {
@@ -28,17 +31,34 @@ const emptyPreferences: CandidatePreferences = {
   experienceLevel: '',
 };
 
-export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpdated, onPreferencesUpdated, onRecommendationsRefreshed }: ProfileScreenProps) {
-  const email = profile?.email ?? auth.currentUser?.email ?? 'Signed-in member';
+export function ProfileScreen({ user, profile, isLoading, error, onClose, onProfileUpdated, onReviewedProfileUpdated, onPreferencesUpdated, onRefreshRecommendations }: ProfileScreenProps) {
+  const email = profile?.email ?? user.email ?? 'Signed-in member';
   const initials = email.slice(0, 2).toUpperCase();
-  const displayName = profile?.displayName ?? 'CareerNova member';
+  const metadataName = user.user_metadata.display_name ?? user.user_metadata.full_name;
+  const displayName = profile?.displayName ?? (typeof metadataName === 'string' ? metadataName : 'CareerNova member');
   const [preferences, setPreferences] = useState<CandidatePreferences>(profile?.preferences ?? emptyPreferences);
   const [isEditingPreferences, setIsEditingPreferences] = useState(false);
   const [isSavingPreferences, setIsSavingPreferences] = useState(false);
   const [isEditingIdentity, setIsEditingIdentity] = useState(false);
-  const [editableName, setEditableName] = useState(profile?.displayName ?? auth.currentUser?.displayName ?? '');
+  const [editableName, setEditableName] = useState(profile?.displayName ?? (typeof metadataName === 'string' ? metadataName : ''));
   const [isSavingIdentity, setIsSavingIdentity] = useState(false);
   const [isRefreshingRecommendations, setIsRefreshingRecommendations] = useState(false);
+
+  const handleRefreshRecommendations = async () => {
+    if (!onRefreshRecommendations) return;
+    setIsRefreshingRecommendations(true);
+    try {
+      await onRefreshRecommendations();
+      Alert.alert('Refresh queued', 'Your personalized job recommendations are being refreshed.');
+    } catch (refreshError) {
+      Alert.alert(
+        'Unable to refresh recommendations',
+        refreshError instanceof Error ? refreshError.message : 'Please try again.',
+      );
+    } finally {
+      setIsRefreshingRecommendations(false);
+    }
+  };
 
   const updatePreference = (field: keyof CandidatePreferences, value: string) => {
     setPreferences((current) => ({ ...current, [field]: value }));
@@ -56,24 +76,19 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
   };
 
   const handleSavePreferences = async () => {
-    const user = auth.currentUser;
-    if (!user) {
-      Alert.alert('Unable to save preferences', 'Sign in before saving your preferences.');
-      return;
-    }
-
     setIsSavingPreferences(true);
     try {
       const savedPreferences: CandidatePreferences = {
+        ...preferences,
         targetRole: preferences.targetRole.trim(),
         domain: preferences.domain.trim(),
         dreamCompany: preferences.dreamCompany.trim(),
         location: preferences.location.trim(),
         workMode: preferences.workMode.trim(),
         experienceLevel: preferences.experienceLevel.trim(),
-        ...(preferences.locationDetails ? { locationDetails: preferences.locationDetails } : {}),
+        employmentType: preferences.employmentType?.trim() || undefined,
       };
-      await saveCandidatePreferences(user.uid, savedPreferences);
+      await saveCandidatePreferences(user.id, savedPreferences);
       setPreferences(savedPreferences);
       onPreferencesUpdated?.(savedPreferences);
       setIsEditingPreferences(false);
@@ -87,16 +102,15 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
   };
 
   const handleSaveIdentity = async () => {
-    const user = auth.currentUser;
     const name = editableName.trim();
-    if (!user || !name) {
+    if (!name) {
       Alert.alert('Add your name', 'Enter a name before saving your profile.');
       return;
     }
 
     setIsSavingIdentity(true);
     try {
-      await saveUserDisplayName(user.uid, name);
+      await saveUserDisplayName(user.id, name);
       onProfileUpdated?.(name);
       setIsEditingIdentity(false);
       Alert.alert('Profile updated', 'Your name was saved successfully.');
@@ -108,30 +122,6 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
     }
   };
 
-  const handleRefreshRecommendations = async () => {
-    if (isEditingPreferences || isSavingPreferences || isRefreshingRecommendations) return;
-
-    setIsRefreshingRecommendations(true);
-    try {
-      const recommendationCount = await refreshPersonalizedRecommendations();
-      Alert.alert(
-        'Job matches refreshed',
-        recommendationCount
-          ? `${recommendationCount} jobs matched your saved preferences and skills.`
-          : 'No matching jobs were found. Try broadening your preferences or updating your resume skills.',
-      );
-      onRecommendationsRefreshed?.();
-    } catch (refreshError) {
-      if (__DEV__) console.error('Unable to refresh job recommendations.', refreshError);
-      const message = refreshError instanceof Error && refreshError.message.includes('Review your resume skills')
-        ? 'Review your resume skills before refreshing job matches.'
-        : 'Save all preferences and review your resume skills before refreshing job matches.';
-      Alert.alert('Unable to refresh job matches', message);
-    } finally {
-      setIsRefreshingRecommendations(false);
-    }
-  };
-
   const savedPreferenceValues = [
     ...(isEditingPreferences ? [
       preferences.targetRole,
@@ -140,6 +130,7 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
       preferences.location,
       preferences.workMode,
       preferences.experienceLevel,
+      preferences.employmentType ?? '',
     ] : [
       profile?.preferences?.targetRole ?? '',
       profile?.preferences?.domain ?? '',
@@ -147,6 +138,7 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
       profile?.preferences?.location ?? '',
       profile?.preferences?.workMode ?? '',
       profile?.preferences?.experienceLevel ?? '',
+      profile?.preferences?.employmentType ?? '',
     ]),
   ].filter(Boolean);
   const stats = profile?.stats ?? { savedRoles: 0, completedTasks: 0, applications: 0 };
@@ -180,7 +172,7 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
 
       {error ? <View style={styles.errorCard}><Text style={styles.errorTitle}>Profile sync unavailable</Text><Text style={styles.errorText}>{error}</Text></View> : null}
 
-      <View style={styles.readinessCard}><View><Text style={styles.readinessKicker}>PROFILE STRENGTH</Text><Text style={styles.readinessTitle}>{profileStrength ? 'A clear direction.' : 'Build your profile.'}</Text><Text style={styles.readinessBody}>{profileStrength ? 'Based on the information you have reviewed and saved.' : 'Add a resume and career preferences to strengthen your profile.'}</Text></View><View style={styles.readinessScore}><Text style={styles.scoreNumber}>{profileStrength}</Text><Text style={styles.scoreLabel}>/ 100</Text></View></View>
+      <View style={styles.readinessCard}><View><Text style={styles.readinessKicker}>PROFILE STRENGTH</Text><Text style={styles.readinessTitle}>{profileStrength ? 'A clear direction.' : 'Build your profile.'}</Text><Text style={styles.readinessBody}>{profileStrength ? 'Based on the information you have reviewed and saved.' : 'Add your career preferences or upload a resume to build your profile.'}</Text></View><View style={styles.readinessScore}><Text style={styles.scoreNumber}>{profileStrength}</Text><Text style={styles.scoreLabel}>/ 100</Text></View></View>
 
       <View style={styles.statsRow}><View style={styles.stat}><Text style={styles.statNumber}>{stats.savedRoles}</Text><Text style={styles.statLabel}>roles saved</Text></View><View style={styles.statDivider} /><View style={styles.stat}><Text style={styles.statNumber}>{stats.completedTasks}</Text><Text style={styles.statLabel}>tasks done</Text></View><View style={styles.statDivider} /><View style={styles.stat}><Text style={styles.statNumber}>{stats.applications}</Text><Text style={styles.statLabel}>applications</Text></View></View>
 
@@ -200,6 +192,7 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
             />
             <OptionChips label="Work mode" value={preferences.workMode} options={workModeOptions} onChange={(value) => updatePreference('workMode', value)} />
             <OptionChips label="Experience level" value={preferences.experienceLevel} options={experienceOptions} onChange={(value) => updatePreference('experienceLevel', value)} />
+            <OptionChips label="Employment type" value={preferences.employmentType ?? ''} options={employmentTypeOptions} onChange={(value) => updatePreference('employmentType', value)} />
             <Pressable disabled={isSavingPreferences} onPress={() => { void handleSavePreferences(); }} style={styles.preferenceSave}>{isSavingPreferences ? <ActivityIndicator color="#F6F4E9" /> : <Text style={styles.preferenceSaveText}>Save preferences</Text>}</Pressable>
           </>
         ) : (
@@ -211,24 +204,31 @@ export function ProfileScreen({ profile, isLoading, error, onClose, onProfileUpd
       <View style={styles.refreshCard}>
         <View style={styles.refreshCopy}>
           <Text style={styles.refreshTitle}>Refresh job matches</Text>
-          <Text style={styles.refreshBody}>Check your saved preferences and reviewed resume skills, then find the latest matches.</Text>
+          <Text style={styles.refreshBody}>Queue an updated match using your saved preferences and reviewed skills.</Text>
         </View>
         <Pressable
-          disabled={isEditingPreferences || isRefreshingRecommendations}
+          accessibilityRole="button"
+          disabled={isRefreshingRecommendations || !onRefreshRecommendations}
           onPress={() => { void handleRefreshRecommendations(); }}
-          style={[styles.refreshButton, (isEditingPreferences || isRefreshingRecommendations) && styles.disabledButton]}
+          style={[styles.refreshButton, (isRefreshingRecommendations || !onRefreshRecommendations) && styles.disabledButton]}
         >
-          {isRefreshingRecommendations ? <ActivityIndicator color={colors.inkOnPrimary} /> : <Text style={styles.refreshButtonText}>Refresh</Text>}
+          {isRefreshingRecommendations
+            ? <ActivityIndicator color={colors.inkOnPrimary} />
+            : <Text style={styles.refreshButtonText}>Refresh</Text>}
         </Pressable>
       </View>
 
       <Text style={styles.sectionTitle}>Resume & skills</Text>
-      <ResumeScreen embedded />
+      <ResumeScreen
+        embedded
+        user={user}
+        onReviewedProfileUpdated={onReviewedProfileUpdated}
+      />
 
       <Text style={styles.sectionTitle}>Account</Text>
 
       <Pressable onPress={() => {
-        void signOut(auth).catch((signOutError) => {
+        void logout().catch((signOutError) => {
           if (__DEV__) console.error('Sign out failed.', signOutError);
           Alert.alert('Unable to sign out', 'Please try again.');
         });

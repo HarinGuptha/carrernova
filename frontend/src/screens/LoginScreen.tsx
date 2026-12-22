@@ -3,15 +3,16 @@ import { Alert, Pressable, StyleSheet, Text } from 'react-native';
 import { AuthButton } from '../components/AuthButton';
 import { AuthTextInput } from '../components/AuthTextInput';
 import { SocialAuthButtons } from '../components/SocialAuthButtons';
-import { loginWithEmail, validateEmail, validatePassword } from '../services/auth';
+import { getAuthErrorCode, loginWithEmail, validateEmail, validatePassword } from '../services/supabaseAuth';
 import { AuthLayout } from './AuthLayout';
 import { colors } from '../theme';
 
 type LoginScreenProps = {
   onSwitchToSignup: () => void;
+  onVerificationPending: (email: string) => void;
 };
 
-export function LoginScreen({ onSwitchToSignup }: LoginScreenProps) {
+export function LoginScreen({ onSwitchToSignup, onVerificationPending }: LoginScreenProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
@@ -31,6 +32,10 @@ export function LoginScreen({ onSwitchToSignup }: LoginScreenProps) {
     try {
       await loginWithEmail(email, password);
     } catch (error) {
+      if (getAuthErrorCode(error) === 'email_not_confirmed') {
+        onVerificationPending(email.trim());
+        return;
+      }
       Alert.alert('Unable to sign in', error instanceof Error ? error.message : 'Please try again.');
     } finally {
       setIsLoading(false);

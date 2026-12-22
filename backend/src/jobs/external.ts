@@ -19,49 +19,65 @@ function list(value: unknown) {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
-function toRawJob(item: Record<string, unknown>, source: ExternalSource): RawJob | null {
+export function toRawJob(item: Record<string, unknown>, source: ExternalSource): RawJob | null {
   const title = source === 'jobicy'
     ? string(item.jobTitle)
-    : string(item.title) ?? string(item.position);
+    : string(item.title) ?? string(item.position) ?? string(item.jobTitle);
+  const jobUrl = string(item.jobUrl) ?? string(item.job_url) ?? string(item.detailUrl) ?? string(item.detail_url) ?? string(item.url);
   const applicationUrl = source === 'himalayas'
-    ? string(item.applicationLink)
-    : string(item.applicationUrl) ?? string(item.url) ?? string(item.job_url) ?? string(item.apply_url);
-  if (!title || !applicationUrl) return null;
-  const companyName = string(item.companyName) ?? string(item.company_name) ?? string(item.company) ?? 'Unknown company';
+    ? string(item.applicationLink) ?? string(item.applyUrl) ?? jobUrl
+    : string(item.applicationUrl) ?? string(item.applyUrl) ?? string(item.url) ?? string(item.job_url) ?? string(item.apply_url);
+  if (!title || (!applicationUrl && !jobUrl)) return null;
+  const companyName = string(item.companyName) ?? string(item.company_name) ?? string(item.company);
   const locationRestrictions = list(item.locationRestrictions);
   const locationValue = source === 'jobicy'
-    ? string(item.jobGeo) ?? 'Remote'
-    : string(item.location) ?? string(item.candidate_required_location) ?? locationRestrictions.join(', ');
-  const location = locationValue || 'Remote';
+    ? string(item.jobGeo)
+    : string(item.location);
   const description = source === 'jobicy'
     ? string(item.jobDescription) ?? string(item.jobExcerpt) ?? ''
     : string(item.description) ?? string(item.excerpt) ?? string(item.descriptionPlain) ?? string(item.job_description) ?? '';
-  const categories = source === 'jobicy' ? list(item.jobIndustry) : list(item.categories);
   const employmentTypes = source === 'jobicy' ? list(item.jobType) : [];
   const salaryMin = stringOrNumber(source === 'jobicy' ? item.salaryMin : item.minSalary);
   const salaryMax = stringOrNumber(source === 'jobicy' ? item.salaryMax : item.maxSalary);
   const salaryPeriod = string(item.salaryPeriod);
   const currency = string(item.salaryCurrency) ?? string(item.currency);
+  const requiredSkills = list(item.requiredSkills).length ? list(item.requiredSkills) : list(item.skillsRequired);
+  const preferredSkills = list(item.preferredSkills).length ? list(item.preferredSkills) : list(item.skillsPreferred);
   const remoteEligibility = source === 'jobicy'
     ? string(item.jobGeo)
-    : locationRestrictions.join(', ') || string(item.location) || string(item.candidate_required_location);
+    : locationRestrictions.join(', ') || string(item.candidate_required_location);
   return {
-    sourceJobId: string(item.guid) ?? string(item.id) ?? applicationUrl,
+    sourceJobId: stringOrNumber(item.guid) ?? stringOrNumber(item.id) ?? jobUrl ?? applicationUrl,
+    companyId: string(item.companyId) ?? string(item.company_id),
     title,
     companyName,
-    location,
-    country: source === 'himalayas' ? locationRestrictions.join(', ') : string(item.country),
+    jobUrl,
+    applicationUrl,
+    location: locationValue,
+    secondaryLocations: list(item.secondaryLocations).length ? list(item.secondaryLocations) : undefined,
+    country: string(item.country),
     countryCode: string(item.countryCode) ?? string(item.country_code),
     description,
-    department: categories.join(', ') || (string(item.category) ?? string(item.job_category)),
+    department: string(item.department) ?? string(item.category) ?? string(item.job_category),
+    team: string(item.team),
     workMode: 'remote',
     remoteEligibility,
     employmentType: employmentTypes.join(', ') || (string(item.employmentType) ?? string(item.job_type)),
     seniority: string(item.jobLevel) ?? string(item.seniority),
-    applicationUrl,
+    requiredExperience: stringOrNumber(item.requiredExperience) ?? stringOrNumber(item.experience),
+    requiredSkills: requiredSkills.length ? requiredSkills : undefined,
+    skills: list(item.skills).length ? list(item.skills) : undefined,
+    preferredSkills: preferredSkills.length ? preferredSkills : undefined,
+    tags: list(item.tags).length ? list(item.tags) : list(item.jobTags).length ? list(item.jobTags) : undefined,
+    qualifications: list(item.qualifications).length ? list(item.qualifications) : undefined,
+    requiredQualifications: list(item.requiredQualifications).length ? list(item.requiredQualifications) : undefined,
+    preferredQualifications: list(item.preferredQualifications).length ? list(item.preferredQualifications) : undefined,
     publishedAt: dateFromUnixSeconds(item.pubDate) ?? string(item.publication_date) ?? string(item.date),
-    updatedAt: string(item.updatedAt),
-    compensation: salaryMin || salaryMax ? `${salaryMin ?? ''}${salaryMin && salaryMax ? ' - ' : ''}${salaryMax ?? ''}${salaryPeriod ? ` / ${salaryPeriod}` : ''}` : string(item.salary) ?? string(item.salary_range),
+    updatedAt: string(item.updatedAt) ?? string(item.updated_at),
+    isActive: typeof item.isActive === 'boolean'
+      ? item.isActive
+      : typeof item.is_active === 'boolean' ? item.is_active : undefined,
+    compensation: salaryMin || salaryMax ? `${salaryMin ?? ''}${salaryMin && salaryMax ? ' - ' : ''}${salaryMax ?? ''}${salaryPeriod ? ` / ${salaryPeriod}` : ''}` : stringOrNumber(item.salary) ?? string(item.salary_range),
     currency,
   };
 }

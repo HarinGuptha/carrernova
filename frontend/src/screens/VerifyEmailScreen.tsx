@@ -1,24 +1,26 @@
 import { useState } from 'react';
 import { Alert, Pressable, StyleSheet, Text } from 'react-native';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import { AuthButton } from '../components/AuthButton';
 import { AuthLayout } from './AuthLayout';
-import { logout, refreshCurrentUser, resendEmailVerification } from '../services/auth';
+import { logout, refreshCurrentUser, resendEmailVerification } from '../services/supabaseAuth';
 import { colors } from '../theme';
 
 type VerifyEmailScreenProps = {
-  user: User;
+  email: string;
+  user: User | null;
   onVerified: (user: User) => void;
+  onReturnToLogin: () => void;
 };
 
-export function VerifyEmailScreen({ user, onVerified }: VerifyEmailScreenProps) {
+export function VerifyEmailScreen({ email, user, onVerified, onReturnToLogin }: VerifyEmailScreenProps) {
   const [isLoading, setIsLoading] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
 
   const handleResend = async () => {
     setIsLoading(true);
     try {
-      await resendEmailVerification();
+      await resendEmailVerification(email);
       Alert.alert('Verification email sent', 'Check your inbox and spam folder for the verification link.');
     } catch (error) {
       Alert.alert('Unable to send email', error instanceof Error ? error.message : 'Please try again.');
@@ -31,7 +33,7 @@ export function VerifyEmailScreen({ user, onVerified }: VerifyEmailScreenProps) 
     setIsLoading(true);
     try {
       const refreshedUser = await refreshCurrentUser();
-      if (!refreshedUser?.emailVerified) {
+      if (!refreshedUser?.email_confirmed_at) {
         Alert.alert('Not verified yet', 'Open the verification link in your email, then try again.');
         return;
       }
@@ -47,7 +49,10 @@ export function VerifyEmailScreen({ user, onVerified }: VerifyEmailScreenProps) 
   const handleSignOut = async () => {
     setIsSigningOut(true);
     try {
-      await logout();
+      if (user) {
+        await logout();
+      }
+      onReturnToLogin();
     } catch (error) {
       Alert.alert('Unable to sign out', error instanceof Error ? error.message : 'Please try again.');
     } finally {
@@ -59,7 +64,7 @@ export function VerifyEmailScreen({ user, onVerified }: VerifyEmailScreenProps) 
     <AuthLayout
       eyebrow="ONE LAST STEP"
       title="Verify your email."
-      subtitle={`We sent a verification link to ${user.email ?? 'your email address'}. Verify it before entering CareerNova.`}
+      subtitle={`We sent a verification link to ${email || user?.email || 'your email address'}. Verify it before entering CareerNova.`}
     >
       <AuthButton label="I verified my email" loading={isLoading} onPress={handleCheckVerification} />
       <AuthButton label="Resend verification email" loading={isLoading} onPress={handleResend} variant="secondary" />

@@ -1,20 +1,20 @@
-# CareerNova Backend
+# CareerNova Worker
 
-This folder is intentionally isolated from the Expo frontend. Add the backend implementation here without changing the mobile app entrypoint.
+This workspace contains the trusted Node.js 22 worker and shared job-source and resume-processing logic. It does not currently expose an HTTP server or REST routes.
 
-Suggested modules:
+## Worker
 
-- `src/controllers/` - request handlers
-- `src/services/` - resume parsing, job matching, skill gaps, and roadmap logic
-- `src/models/` - database models
-- `src/routes/` - REST route definitions
-- `src/config/` - environment and database configuration
-- `tests/` - API and service tests
+`src/worker/index.ts` starts the resume and personalized-recommendation workers together. Both poll Supabase processing queues and use server-side Supabase credentials. Resume extraction additionally requires the OpenRouter API key.
 
-The frontend API client expects the backend base URL from `EXPO_PUBLIC_API_URL` and defaults to `http://localhost:3000/api`.
+If `backend/.env` does not exist, create it from `.env.example`; otherwise merge the required development-only values without overwriting existing credentials. Then run:
 
-## M2 resume extraction
+```powershell
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+npm run worker
+```
 
-`src/index.ts` exports `processResume`, a Firebase Storage `onObjectFinalized` trigger. It accepts private user-scoped PDF/DOCX uploads, extracts selectable text with `pdf-parse` or `mammoth`, performs deterministic quality checks, then calls server-side OpenRouter using the Firebase Functions `OPENROUTER_API_KEY` secret for resume validation and structured extraction. It writes structured evidence plus extraction status to the matching Firestore resume document and never stores raw resume text.
+Never put the service-role key or AI-provider key in the Expo app, source control, or client-visible logs. The worker must be hosted as a continuously running trusted process; this repository does not configure hosting, monitoring, or alerting.
 
-For local development, replace the placeholder in `backend/.env`. This file is ignored by Git and the key must never be placed in the Expo frontend. For deployed Firebase Functions, configure the same value as the `OPENROUTER_API_KEY` Firebase Functions secret; the local `.env` file is not a substitute for the deployed secret. If the provider is not configured, processing fails explicitly rather than fabricating extracted data.
+## Tests
+
+Run `npm test` from this directory. It builds TypeScript and runs the provider, normalization, matching, resume-worker, and recommendation-worker tests. Supabase SQL and local-only integration tests are under `../supabase/tests/`; they do not prove hosted-project behavior.

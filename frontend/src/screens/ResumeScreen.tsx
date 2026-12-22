@@ -1,18 +1,29 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
-import { ActivityIndicator, Alert, Animated, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
-import { auth } from '../config/firebase';
-import { saveExtractedProfile, subscribeToLatestResume, uploadResume } from '../services/resume';
-import type { ExtractedProfile, ResumeMetadata } from '../types/resume';
+import { ActivityIndicator, Animated, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import type { User } from '@supabase/supabase-js';
+import {
+  enqueueResumeProcessing,
+  listSupabaseResumes,
+  ResumeFileValidationError,
+  ResumeProcessingQueueError,
+  ResumeUploadCleanupError,
+  saveReviewedResumeProfile,
+  uploadSupabaseResume,
+} from '../services/supabaseResume';
+import type { ExtractedProfile, SupabaseResumeMetadata } from '../types/resume';
 import { colors } from '../theme';
 
 type ResumeScreenProps = {
+  user: User;
   onClose?: () => void;
   embedded?: boolean;
+  onReviewedProfileUpdated?: (profile: ExtractedProfile) => void;
 };
 
 const emptyProfile: ExtractedProfile = { fullName: '', headline: '', skills: [], education: [], experience: [], projects: [] };
 const supportedMimeTypes = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'];
+const resumePollingIntervalMs = 3500;
 
 function safeText(value: unknown): string {
   if (typeof value === 'string') return value.trim();
@@ -63,49 +74,101 @@ function hasMeaningfulProfile(profile: ExtractedProfile | null): profile is Extr
   ));
 }
 
-export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
-  const [resume, setResume] = useState<ResumeMetadata | null>(null);
+export function ResumeScreen({ user, embedded = false, onClose, onReviewedProfileUpdated }: ResumeScreenProps) {
+  const [resumes, setResumes] = useState<SupabaseResumeMetadata[]>([]);
+  const [selectedResumeId, setSelectedResumeId] = useState<string | null>(null);
   const [profile, setProfile] = useState<ExtractedProfile>(emptyProfile);
+  const [isLoadingResumes, setIsLoadingResumes] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [queueRetryResumeId, setQueueRetryResumeId] = useState<string | null>(null);
+  const isMountedRef = useRef(false);
   const profileRef = useRef<ExtractedProfile>(emptyProfile);
 
-  useEffect(() => {
-    const user = auth.currentUser;
-    if (!user) return;
+  const reloadResumes = useCallback(async () => {
+    try {
+      const loaded = await listSupabaseResumes(user.id);
+      if (!isMountedRef.current) return;
 
-    let isMounted = true;
-    const unsubscribe = subscribeToLatestResume(
-      user.uid,
-      (latestResume) => {
-        if (!isMounted || !latestResume) return;
-        setResume(latestResume);
-        const extractedProfile = normalizeExtractedProfile(latestResume.extractedProfile);
-        const isReady = latestResume.extractionStatus === 'ready' && hasMeaningfulProfile(extractedProfile);
-        if (!isReady) {
+      setResumes(loaded);
+      const selected = loaded.find((item) => item.id === selectedResumeId) ?? loaded[0] ?? null;
+      if (!selected) {
+        setSelectedResumeId(null);
+        if (!isEditing) {
           setProfile(emptyProfile);
           profileRef.current = emptyProfile;
-          setIsEditing(false);
-          setSaveMessage(null);
-          return;
         }
-        if (extractedProfile && JSON.stringify(profileRef.current) !== JSON.stringify(extractedProfile)) {
-          setProfile(extractedProfile);
-          profileRef.current = extractedProfile;
+      } else {
+        if (selected.id !== selectedResumeId) setSelectedResumeId(selected.id);
+        if (!isEditing) {
+          const reviewedOrExtracted = selected.reviewedProfile ?? selected.extractedProfile;
+          const normalized = normalizeExtractedProfile(reviewedOrExtracted);
+          if (selected.extractionStatus === 'ready' && hasMeaningfulProfile(normalized)) {
+            setProfile(normalized);
+            profileRef.current = normalized;
+          } else {
+            setProfile(emptyProfile);
+            profileRef.current = emptyProfile;
+          }
         }
-      },
-      (loadError) => {
-        if (!isMounted) return;
-        if (__DEV__) console.error('Unable to load resume metadata.', loadError);
-        setError('We could not load your resume details. Please try again.');
-      },
-    );
+      }
+    } catch {
+      if (isMountedRef.current) {
+        setError('We could not load your resumes. Check your connection and try again.');
+      }
+    } finally {
+      if (isMountedRef.current) setIsLoadingResumes(false);
+    }
+  }, [isEditing, selectedResumeId, user.id]);
 
-    return () => { isMounted = false; unsubscribe(); };
-  }, []);
+  useEffect(() => {
+    isMountedRef.current = true;
+    const timer = setTimeout(() => { void reloadResumes(); }, 0);
+    return () => {
+      clearTimeout(timer);
+      isMountedRef.current = false;
+    };
+  }, [reloadResumes]);
+
+  const resume = useMemo(
+    () => resumes.find((item) => item.id === selectedResumeId) ?? resumes[0] ?? null,
+    [resumes, selectedResumeId],
+  );
+  const hasProcessingResume = resumes.some(
+    (item) => item.extractionStatus === 'pending' || item.extractionStatus === 'processing',
+  );
+
+  useEffect(() => {
+    if (!hasProcessingResume) return;
+    const timer = setInterval(() => { void reloadResumes(); }, resumePollingIntervalMs);
+    return () => clearInterval(timer);
+  }, [hasProcessingResume, reloadResumes]);
+
+  const selectResume = (selected: SupabaseResumeMetadata) => {
+    setSelectedResumeId(selected.id);
+    const reviewedOrExtracted = selected.reviewedProfile ?? selected.extractedProfile;
+    const normalized = normalizeExtractedProfile(reviewedOrExtracted);
+    const nextProfile = selected.extractionStatus === 'ready' && hasMeaningfulProfile(normalized)
+      ? normalized
+      : emptyProfile;
+    setProfile(nextProfile);
+    profileRef.current = nextProfile;
+    setIsEditing(false);
+    setSaveMessage(null);
+    setError(null);
+  };
+
+  const storeUploadedResume = (uploaded: SupabaseResumeMetadata) => {
+    setResumes((current) => [uploaded, ...current.filter((item) => item.id !== uploaded.id)]);
+    setSelectedResumeId(uploaded.id);
+    setProfile(emptyProfile);
+    profileRef.current = emptyProfile;
+    setIsEditing(false);
+    setSaveMessage(null);
+  };
 
   const handlePickResume = async () => {
     try {
@@ -117,30 +180,37 @@ export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
 
       if (result.canceled || !result.assets[0]) return;
       const asset = result.assets[0];
-      const user = auth.currentUser;
-      if (!user) {
-        setError('Sign in before uploading a resume.');
-        return;
-      }
 
       setError(null);
       setIsUploading(true);
-      const uploadResult = await uploadResume(user.uid, asset);
-      setResume(uploadResult.metadata);
-      setProfile(emptyProfile);
-      profileRef.current = emptyProfile;
-      setIsEditing(false);
-      Alert.alert(
-        'Resume uploaded',
-        uploadResult.cleanupWarning
-          ? uploadResult.cleanupWarning
-          : 'Your resume is safely stored. Extraction will begin shortly.',
-      );
+      const uploaded = await uploadSupabaseResume(user.id, asset);
+      storeUploadedResume(uploaded);
     } catch (uploadError) {
-      if (__DEV__) console.error('Resume upload failed.', uploadError);
-      setError('Upload failed. Please try again.');
+      if (uploadError instanceof ResumeProcessingQueueError) {
+        storeUploadedResume(uploadError.metadata);
+        setQueueRetryResumeId(uploadError.metadata.id);
+        setError('Your resume is stored, but processing could not be queued. Retry the request below.');
+      } else if (uploadError instanceof ResumeFileValidationError) {
+        setError(uploadError.message);
+      } else if (uploadError instanceof ResumeUploadCleanupError) {
+        setError(uploadError.message);
+      } else {
+        setError('Resume upload failed. Check your connection and try again.');
+      }
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleRetryProcessing = async () => {
+    if (!resume) return;
+    setError(null);
+    try {
+      await enqueueResumeProcessing(user.id, resume.id);
+      setQueueRetryResumeId(null);
+      await reloadResumes();
+    } catch {
+      setError('Processing could not be queued. Please try again.');
     }
   };
 
@@ -177,7 +247,6 @@ export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
   };
 
   const handleSaveProfile = async () => {
-    const user = auth.currentUser;
     if (!user || !resume) {
       setError('Upload a resume before saving extracted profile details.');
       return;
@@ -186,13 +255,15 @@ export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
     setError(null);
     setIsSaving(true);
     try {
-      await saveExtractedProfile(user.uid, resume.id, profile);
+      await saveReviewedResumeProfile(user.id, resume.id, profile);
       profileRef.current = profile;
-      setResume((current) => current ? { ...current, extractedProfile: profile, extractionStatus: 'ready' } : current);
+      setResumes((current) => current.map((item) => item.id === resume.id
+        ? { ...item, reviewedProfile: profile }
+        : item));
+      onReviewedProfileUpdated?.(profile);
       setSaveMessage('Profile updated successfully');
       setIsEditing(false);
-    } catch (saveError) {
-      if (__DEV__) console.error('Profile save failed.', saveError);
+    } catch {
       setError('Could not save your profile. Please try again.');
     } finally {
       setIsSaving(false);
@@ -213,15 +284,27 @@ export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
       {error ? <View style={styles.errorCard}><Text style={styles.errorTitle}>Something needs attention</Text><Text style={styles.errorText}>{error}</Text></View> : null}
       {saveMessage ? <View style={styles.successToast}><Text style={styles.successToastIcon}>✓</Text><Text style={styles.successToastText}>{saveMessage}</Text></View> : null}
 
-      {!resume ? <EmptyResumeState isUploading={isUploading} onUpload={() => { void handlePickResume(); }} /> : (
+      {isLoadingResumes && !resume ? (
+        <View style={styles.loadingState}><ActivityIndicator color={colors.primary} /><Text style={styles.loadingText}>Loading your private resumes...</Text></View>
+      ) : null}
+      {!resume && !isLoadingResumes ? <EmptyResumeState isUploading={isUploading} onUpload={() => { void handlePickResume(); }} /> : null}
+      {resume ? (
         <View style={styles.resumeBar}>
           <View style={styles.resumeBarIcon}><Text style={styles.resumeBarIconText}>▤</Text></View>
-          <View style={styles.uploadCopy}><Text style={styles.resumeFileName} numberOfLines={1}>{isUploading ? 'Uploading resume...' : resume.fileName}</Text><Text style={styles.resumeFileMeta}>{isUploading ? 'Securing your document' : 'Private · PDF or DOCX'}</Text></View>
+          <View style={styles.uploadCopy}><Text style={styles.resumeFileName} numberOfLines={1}>{isUploading ? 'Uploading resume...' : resume.fileName}</Text><Text style={styles.resumeFileMeta}>{isUploading ? 'Securing your document' : `${resume.isActive ? 'Active · ' : ''}Private · PDF or DOCX`}</Text></View>
           <Pressable accessibilityLabel="Replace resume" disabled={isUploading} onPress={() => { void handlePickResume(); }} style={styles.secondaryButton}><Text style={styles.secondaryButtonText}>{isUploading ? '...' : 'Replace'}</Text></Pressable>
         </View>
-      )}
+      ) : null}
 
-      <ResumeStatus isUploading={isUploading} onRetry={() => { void handlePickResume(); }} resume={resume} />
+      {resumes.length > 1 ? <ResumeHistory resumes={resumes} selectedResumeId={resume?.id ?? null} onSelect={selectResume} /> : null}
+      {resume ? <ResumeStatus isUploading={isUploading} onRetry={() => { void handleRetryProcessing(); }} resume={resume} /> : null}
+      {resume && queueRetryResumeId === resume.id ? (
+        <View style={styles.errorCard}>
+          <Text style={styles.errorTitle}>Resume processing is not queued</Text>
+          <Text style={styles.errorText}>The private upload is complete. Retry the processing request without uploading the file again.</Text>
+          <Pressable disabled={isUploading} onPress={() => { void handleRetryProcessing(); }} style={styles.retryButton}><Text style={styles.retryText}>Retry processing</Text></Pressable>
+        </View>
+      ) : null}
       {resume?.extractionStatus === 'ready' && !hasMeaningfulProfile(profile) ? (
         <View style={styles.errorCard}>
           <Text style={styles.errorTitle}>Profile details were not available</Text>
@@ -251,7 +334,7 @@ export function ResumeScreen({ embedded = false, onClose }: ResumeScreenProps) {
           <ProfileSummary profile={profile} onEdit={() => setIsEditing(true)} />
         )
       ) : null}
-      <Text style={styles.privacyNote}>Your resume is stored under your private Firebase user path. It is not publicly downloadable.</Text>
+      <Text style={styles.privacyNote}>Your resume is stored in private Supabase Storage under your account. It is not publicly downloadable.</Text>
     </>
   );
 
@@ -304,9 +387,45 @@ function EmptyResumeState({ isUploading, onUpload }: { isUploading: boolean; onU
       <Pressable accessibilityLabel="Upload resume" disabled={isUploading} onPress={onUpload} style={styles.primaryButton}>
         {isUploading ? <ActivityIndicator color="#FFFFFF" /> : <><Text style={styles.primaryButtonIcon}>↑</Text><Text style={styles.primaryButtonText}>Upload resume</Text></>}
       </Pressable>
-      <Text style={styles.fileHint}>PDF or DOCX  ·  Maximum 10 MB</Text>
+      <Text style={styles.fileHint}>PDF or DOCX  ·  Maximum 10 MiB</Text>
     </View>
   );
+}
+
+function ResumeHistory({
+  resumes,
+  selectedResumeId,
+  onSelect,
+}: {
+  resumes: SupabaseResumeMetadata[];
+  selectedResumeId: string | null;
+  onSelect: (resume: SupabaseResumeMetadata) => void;
+}) {
+  return (
+    <View style={styles.historyCard}>
+      <Text style={styles.historyTitle}>Resume history</Text>
+      {resumes.map((resume) => (
+        <Pressable
+          key={resume.id}
+          accessibilityRole="button"
+          accessibilityState={{ selected: resume.id === selectedResumeId }}
+          onPress={() => onSelect(resume)}
+          style={[styles.historyRow, resume.id === selectedResumeId && styles.historyRowSelected]}
+        >
+          <View style={styles.historyCopy}>
+            <Text numberOfLines={1} style={styles.historyFileName}>{resume.fileName}</Text>
+            <Text style={styles.historyMeta}>{formatResumeDate(resume.createdAt)} · {resume.extractionStatus}</Text>
+          </View>
+          {resume.isActive ? <Text style={styles.historyActive}>ACTIVE</Text> : null}
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function formatResumeDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? 'Date unavailable' : date.toLocaleDateString();
 }
 
 function ProfileSection({ title, children }: { title: string; children: ReactNode }) {
@@ -350,22 +469,22 @@ function ProfileEditForm({
   );
 }
 
-function ResumeStatus({ isUploading, onRetry, resume }: { isUploading: boolean; onRetry: () => void; resume: ResumeMetadata | null }) {
-  const status = resume?.extractionStatus;
+function ResumeStatus({ isUploading, onRetry, resume }: { isUploading: boolean; onRetry: () => void; resume: SupabaseResumeMetadata }) {
+  const status = resume.extractionStatus;
   const isProcessing = isUploading || status === 'pending' || status === 'processing';
-  const statusCopy = !resume
-    ? { title: 'Waiting for a resume', body: 'Your file will remain private and owner-protected.' }
-    : isUploading
-      ? { title: 'Uploading resume...', body: 'Your file is being stored securely.' }
+  const statusCopy = isUploading
+    ? { title: 'Uploading resume...', body: 'Your file is being stored securely.' }
     : status === 'pending'
       ? { title: 'Resume uploaded. Waiting for extraction...', body: 'A secure server-side parser will process your resume.' }
       : status === 'processing'
         ? { title: 'Extracting resume details...', body: 'Your editable profile will appear when processing is complete.' }
         : status === 'ready'
-          ? { title: 'Resume processed successfully', body: 'Review the extracted details below before saving.' }
+          ? resume.extractedProfile?.extractionSource === 'local_fallback'
+            ? { title: 'Resume ready for review', body: 'AI extraction did not return usable details. Available sections were parsed locally and may be incomplete; review and complete them before saving.' }
+            : { title: 'Resume processed successfully', body: 'Review the extracted details below before saving.' }
         : status === 'invalid'
           ? { title: "This doesn't appear to be a resume.", body: resume.validationMessage ?? 'Please upload a valid resume containing education, skills, projects, experience, or certifications.' }
-        : { title: 'Resume processing failed', body: 'Please upload the resume again to retry extraction.' };
+        : { title: 'Resume processing failed', body: resume.extractionError ?? 'Retry processing without uploading the file again.' };
 
   return (
     <View style={[styles.statusRow, isProcessing && styles.processingCard]}>
@@ -374,7 +493,7 @@ function ResumeStatus({ isUploading, onRetry, resume }: { isUploading: boolean; 
         <Text style={styles.statusTitle}>{statusCopy.title}</Text>
         <Text style={styles.statusBody}>{statusCopy.body}</Text>
         {isProcessing ? <Text style={styles.processingSteps}>✓ Resume uploaded   ✓ Reading document   ◉ Building your profile</Text> : null}
-        {status === 'failed' || status === 'invalid' ? <Pressable onPress={onRetry} style={styles.retryButton}><Text style={styles.retryText}>Replace resume</Text></Pressable> : null}
+        {status === 'failed' ? <Pressable onPress={onRetry} style={styles.retryButton}><Text style={styles.retryText}>Retry processing</Text></Pressable> : null}
       </View>
     </View>
   );
@@ -404,6 +523,8 @@ function Field({ label, value, placeholder, onChangeText, multiline = false }: F
 const styles = StyleSheet.create({
   container: { backgroundColor: colors.background, paddingHorizontal: 20, paddingBottom: 112 },
   embeddedContainer: { paddingBottom: 24 },
+  loadingState: { alignItems: 'center', backgroundColor: colors.surface, borderRadius: 18, flexDirection: 'row', justifyContent: 'center', marginBottom: 14, padding: 22 },
+  loadingText: { color: colors.muted, fontSize: 11, marginLeft: 10 },
   header: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingBottom: 22, paddingTop: 16 },
   eyebrow: { color: colors.primary, fontSize: 10, fontWeight: '800', letterSpacing: 1.5, marginBottom: 7 },
   title: { color: colors.text, fontSize: 28, fontWeight: '800', letterSpacing: -0.8 },
@@ -437,6 +558,14 @@ const styles = StyleSheet.create({
   uploadCopy: { flex: 1 },
   resumeFileName: { color: colors.text, fontSize: 12, fontWeight: '800', marginBottom: 4 },
   resumeFileMeta: { color: colors.muted, fontSize: 10 },
+  historyCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: 17, borderWidth: 1, marginTop: 10, padding: 13 },
+  historyTitle: { color: colors.text, fontSize: 11, fontWeight: '800', marginBottom: 7 },
+  historyRow: { alignItems: 'center', borderRadius: 11, flexDirection: 'row', marginTop: 5, paddingHorizontal: 10, paddingVertical: 9 },
+  historyRowSelected: { backgroundColor: colors.softPrimary },
+  historyCopy: { flex: 1, marginRight: 8 },
+  historyFileName: { color: colors.text, fontSize: 11, fontWeight: '700' },
+  historyMeta: { color: colors.muted, fontSize: 9, marginTop: 3, textTransform: 'capitalize' },
+  historyActive: { color: colors.success, fontSize: 8, fontWeight: '800', letterSpacing: 0.6 },
   secondaryButton: { backgroundColor: colors.softPrimary, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 9 },
   secondaryButtonText: { color: colors.primaryDark, fontSize: 10, fontWeight: '800' },
   statusRow: { alignItems: 'flex-start', flexDirection: 'row', marginBottom: 24, marginTop: 14, paddingHorizontal: 3 },

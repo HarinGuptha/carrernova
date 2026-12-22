@@ -5,12 +5,13 @@ type AuthButtonProps = {
   label: string;
   onPress: () => void;
   loading?: boolean;
+  disabled?: boolean;
   variant?: 'primary' | 'secondary';
 };
 
-export function AuthButton({ label, onPress, loading = false, variant = 'primary' }: AuthButtonProps) {
+export function AuthButton({ label, onPress, loading = false, disabled = false, variant = 'primary' }: AuthButtonProps) {
   return (
-    <Pressable disabled={loading} onPress={onPress} style={[styles.button, variant === 'secondary' && styles.secondaryButton]}>
+    <Pressable disabled={loading || disabled} onPress={onPress} style={[styles.button, variant === 'secondary' && styles.secondaryButton]}>
       {loading ? <ActivityIndicator color={variant === 'primary' ? colors.inkOnPrimary : colors.primaryDark} /> : <Text style={[styles.label, variant === 'secondary' && styles.secondaryLabel]}>{label}</Text>}
     </Pressable>
   );

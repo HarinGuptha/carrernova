@@ -5,12 +5,14 @@ CareerNova: A Personalized Career Readiness and Recommendation Platform is a mob
 ## Repository boundaries
 
 - `frontend/` is the Expo/React Native/TypeScript workspace. Run its commands from that directory.
-- `backend/` is isolated for future Firebase-compatible server work.
+- `backend/` contains the trusted Supabase worker.
 - Root `App.tsx` is a thin bridge only; do not put screens or business logic there.
 - Preserve the frontend-only `.easignore` and `EAS_NO_VCS`/`EAS_PROJECT_ROOT` upload workflow because the Git root is above CareerNova.
 
 ## Approved stack
 
-Use the Abstract.docx stack: React Native, Expo, TypeScript, React Native Web, Firebase Authentication, Cloud Firestore, Firebase Cloud Storage, Google OAuth 2.0, NLP, embeddings, semantic matching, weighted ranking, LLMs, RAG, and Greenhouse/Lever/Ashby/company career sources. Do not introduce the earlier FastAPI, PostgreSQL, ChromaDB, FAISS, LangChain, Docker, or Google Programmable Search proposal without an explicit decision.
+Use React Native, Expo, TypeScript, React Native Web, Supabase Auth, PostgreSQL, private Supabase Storage, and a trusted Node.js worker; use Realtime where needed. Supabase is the sole active backend. Do not add Firebase runtime dependencies, dual-backend support, identity linking, or imports of historical Firebase data. New users register with Supabase Auth. Reuse existing provider integrations, matching algorithms, resume parsing logic, and application code where appropriate. Production changes require separate approval.
 
-Read `docs/PROJECT_CONTEXT.md` and `docs/IMPLEMENTATION_ROADMAP.md` before substantial work. Do not claim features or tests are complete without verifying them. Never put secrets in the Expo client; use Firebase rules and server-side secret management.
+Continue using the approved mobile stack, NLP, embeddings, semantic matching, weighted ranking, LLMs, RAG, and Greenhouse/Lever/Ashby/company career sources. Do not introduce the earlier FastAPI, ChromaDB, FAISS, LangChain, or Google Programmable Search proposal without an explicit decision.
+
+Read `docs/PROJECT_CONTEXT.md` and `docs/IMPLEMENTATION_ROADMAP.md` before substantial work. Do not claim features or tests are complete without verifying them. Never put secrets in the Expo client; use Supabase RLS and server-side secret management.
