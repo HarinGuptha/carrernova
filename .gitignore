@@ -6,10 +6,12 @@ node_modules/
 .env
 .env.*
 !.env.example
+!.env.development.example
+!.env.production.example
 
-# Firebase secrets
+# Service-account credentials
 serviceAccountKey.json
-firebase-adminsdk-*.json
+*-adminsdk-*.json
 
 # Expo
 .expo/
@@ -62,9 +64,3 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
-
-# Firebase local emulator data
-.firebase/
-
-# Firebase cache
-firebase-debug.log

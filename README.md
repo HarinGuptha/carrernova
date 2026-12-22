@@ -1,68 +1,87 @@
 # CareerNova
 
-CareerNova is a mobile-first career companion for students and early-career candidates. The current MVP shell is built with Expo and React Native.
+CareerNova is a mobile-first career companion for students and early-career candidates. Its current product focus is authenticated profiles, private resume processing, and personalized job discovery. Roadmaps and interview practice are supporting product areas and remain prototypes.
 
-## Run locally
+## Architecture
 
-```bash
+- `frontend/` is the Expo, React Native, TypeScript, and React Native Web app.
+- `backend/` contains the trusted Node.js worker for resume extraction and personalized recommendations.
+- `supabase/` contains the PostgreSQL migrations and database/Storage tests.
+- `frontend/src/navigation/AppNavigator.tsx` owns the current tab and auth-screen flow; navigation is not file-based.
+- Supabase Auth, PostgreSQL, and private Supabase Storage are the only active application backend.
+- No Firebase identity, profile, resume, or other historical data migration or dual-backend flow is supported.
+
+See [Project Context](docs/PROJECT_CONTEXT.md) for the architecture and implementation boundaries, [Implementation Roadmap](docs/IMPLEMENTATION_ROADMAP.md) for verified status, and [Supabase Dashboard Setup](docs/SUPABASE_DASHBOARD_SETUP.md) for isolated development-project checks.
+
+## Local setup
+
+Use Node.js 22.13 or later. Install dependencies from each workspace:
+
+```powershell
 cd frontend
-npx --yes node@22 node_modules\expo\bin\cli start
+npm ci
+cd ../backend
+npm ci
 ```
 
-Use Expo Go to open the development server. For a device outside your local network, use the working ngrok tunnel command:
+Copy `frontend/.env.example` to `frontend/.env` only if a local file does not already exist; otherwise merge the required public Supabase settings. Set the worker-only values described in `backend/.env.example` in `backend/.env`. Never put a service-role key or AI provider key in the Expo app.
 
-```bash
+Start Expo Go:
+
+```powershell
 cd frontend
-npx --yes node@22 node_modules\expo\bin\cli start --tunnel ngrok
+npm start
 ```
 
-For a browser preview, append `--web` instead of `--tunnel ngrok`.
+For a physical Android development build on the same Wi-Fi network:
 
-Use `npm run web` or `npx --yes node@22 node_modules\\expo\\bin\\cli start --web --clear` for React Native Web. A URL containing `/_expo/loading` belongs to the development-client loader and is not the browser app entrypoint.
+```powershell
+cd frontend
+npm run start:dev-client
+```
 
-Node.js 22.13+ is required by the current Expo toolchain. The `@expo/ngrok` helper is installed in the frontend dev dependencies, so the tunnel does not require Expo account login.
+For a browser preview, run `npm run web` from `frontend/`. If local networking is blocked, use `npm run start:dev-client:tunnel`. A physical phone cannot load a Metro server bound to `localhost`.
 
-## Project structure
+Run the worker after configuring its server-side environment:
 
-- `frontend/App.tsx` - Expo entrypoint that only links to the frontend navigator
-- `frontend/app.json` - Expo configuration
-- `frontend/package.json` - frontend dependencies and scripts
-- `frontend/assets/` - mobile and web assets
-- `frontend/src/components/` - reusable UI components
-- `frontend/src/data/` - local mock data used by the MVP UI
-- `frontend/src/navigation/` - app navigation and tab state
-- `frontend/src/screens/` - feature screens for auth, profile, jobs, roadmap, and interviews
-- `frontend/src/services/` - API clients and integrations for resume parsing and recommendations
-- `frontend/src/state/` - shared session and profile state
-- `frontend/src/types/` - shared frontend domain models
-- `backend/` - isolated backend workspace for controllers, services, models, routes, config, and tests
+```powershell
+cd backend
+npm run worker
+```
 
-All frontend commands should be run from `frontend/`. The repository root is reserved for workspace documentation and the separate application folders.
+The worker polls both queues. It requires the Supabase URL, service-role key, and OpenRouter API key. Worker uptime and hosting are not configured by this repository.
 
-## Implementation docs
+## Checks
 
-- `docs/PROJECT_CONTEXT.md` - confirmed product, stack, architecture boundaries, and current implementation scope
-- `docs/IMPLEMENTATION_ROADMAP.md` - milestone status and command evidence
-- `docs/FIREBASE_SETUP.md` - local Firebase, Firestore rules, and isolated EAS setup
+Run frontend commands from `frontend/`:
 
-## Authentication setup
+```powershell
+npm run lint
+npx tsc --noEmit
+npm test
+```
 
-Copy `frontend/.env.example` to `frontend/.env`; the provided CareerNova Firebase web configuration belongs in that local file. In Firebase Console, enable Email/Password and Google under Authentication > Sign-in method. Android Google sign-in is configured; iOS is intentionally deferred until an iOS OAuth client ID is available. Web uses Firebase's browser popup flow.
+Run backend checks from `backend/`:
 
-For web testing, use `npx --yes node@22 node_modules\\expo\\bin\\cli start --web` and enable Google in Firebase. For Android Google OAuth, Expo's current guidance requires a development build because Expo Go cannot complete custom OAuth redirects. Build/run the Android development client after setting the `careernova` scheme, then register the matching redirect URI in Google Cloud Console.
+```powershell
+npm test
+```
 
-LinkedIn and GitHub buttons are included in the UI, but their OAuth client secrets must stay in the backend. Implement the exchange in `backend/`, then return a Firebase custom token or provider credential to the mobile client. Do not put provider secrets in `frontend/.env` or the app bundle.
+`npm test` builds the TypeScript worker and runs its Node tests. Supabase SQL tests and local-only integration tests are in `supabase/tests/`; they do not prove hosted-project behavior.
 
-## MVP flow
+## Supabase and data safety
 
-The first screen focuses on career readiness, a next action, job matches, and roadmap progress. The bottom navigation is wired for the Home, Discover, Roadmap, and Profile destinations so feature screens can be added without changing the dashboard's visual language.
+The versioned migrations are under `supabase/migrations/`. The project owner reports that `20261221221200_resume_processing_worker.sql`, `20261221234000_personalized_job_recommendations.sql`, and `20261222002000_profile_recovery_rpc.sql` have been applied to production. This repository does not independently verify hosted state. Preserve the existing Supabase account and uploaded resume; do not reset the project or rerun migrations against it. Do not execute production database operations as part of local development.
 
-## M3 job ingestion
+New users register with Supabase Auth. Keep the Supabase publishable key in frontend configuration and keep service-role and AI-provider secrets on the trusted worker only. Do not commit populated `.env` files.
 
-Profile changes fetch enabled public Greenhouse, Lever, and Ashby boards directly in the backend. Jobs are normalized in memory, evaluated for the current user, and stored only in that user's recommendation subcollection. The enabled board identifiers are configured in `backend/src/jobs/companies.ts`.
+## EAS build boundary
 
-M3 intentionally does not implement embeddings, semantic matching, advanced ranking, or AI recommendations. Deploy Firebase Functions and rules manually after reviewing the changes.
+The Git root may be above this project. Build only the frontend workspace and preserve its `.easignore` workflow:
 
-The recommendation fetch path also supports authorized public remote-job feeds from Himalayas, Remote OK, Jobicy, and Remotive, plus unauthenticated JobsForce India, Active Vacancies, 101 Careers, eGig, and RemoShift adapters. These feeds are normalized into the same personalized recommendation pipeline, deduplicated by canonical application URL, and retained only when they pass the relevance threshold. JobsForce India is India-focused; RemoShift is used only for remote postings. Provider terms, attribution requirements, rate limits, and availability still apply. YubHub is not enabled because its developer documentation requires an account/API access for REST feeds and no unauthenticated public JSON feed URL was verified. eGig uses its verified read-only JSON endpoint; an MCP-only integration was not added.
-
-Profile writes trigger deterministic recommendation generation in `users/{uid}/jobRecommendations`. Recommendation documents contain scores, matched/missing skills, reasons, and the normalized job display/application fields. Discover observes only this user-specific subcollection and does not depend on the global `jobs` collection. The legacy `ingestJobsScheduled` and `ingestJobsManual` exports remain debug-only global catalogue tools and are not required for recommendations.
+```powershell
+$env:EAS_NO_VCS="1"
+$env:EAS_PROJECT_ROOT=(Resolve-Path .\frontend).Path
+cd frontend
+npx eas-cli@latest build --profile development --platform android --non-interactive
+```

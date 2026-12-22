@@ -5,12 +5,15 @@ import type { IndiaSearchCriteria } from './jobsforceindia';
 type Source = 'activevacancies' | '101careers' | 'egig' | 'remoshift';
 
 function isIndia(criteria: IndiaSearchCriteria) {
-  return criteria.countryCode?.toUpperCase() === 'IN' || criteria.country?.toLowerCase() === 'india'
-    || Boolean(criteria.city || criteria.state);
+  return criteria.countryCode?.trim().toUpperCase() === 'IN' || criteria.country?.trim().toLowerCase() === 'india';
 }
 
 function text(value: unknown) {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function textOrNumber(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : text(value);
 }
 
 function mode(value: unknown) {
@@ -19,7 +22,7 @@ function mode(value: unknown) {
   if (normalized.includes('remote') || normalized.includes('wfh')) return 'remote';
   if (normalized.includes('hybrid')) return 'hybrid';
   if (normalized.includes('onsite') || normalized.includes('on site') || normalized.includes('office')) return 'onsite';
-  return undefined;
+  return text(value);
 }
 
 function jobType(value: unknown) {
@@ -29,38 +32,49 @@ function jobType(value: unknown) {
   if (normalized.includes('part time')) return 'part-time';
   if (normalized.includes('contract')) return 'contract';
   if (normalized.includes('full time')) return 'full-time';
-  return undefined;
+  return text(value);
 }
 
-function toRaw(item: Record<string, unknown>, source: Source): RawJob | null {
+export function toRaw(item: Record<string, unknown>, source: Source): RawJob | null {
   const title = text(item.title);
-  const applicationUrl = text(item.apply_url) ?? text(item.url) ?? text(item.detail_url);
+  const jobUrl = text(item.job_url) ?? text(item.detail_url) ?? text(item.url);
+  const applicationUrl = text(item.apply_url) ?? text(item.applyUrl) ?? jobUrl;
   if (!title || !applicationUrl) return null;
   const location = typeof item.location === 'object' && item.location
     ? [text((item.location as Record<string, unknown>).city), text((item.location as Record<string, unknown>).state), text((item.location as Record<string, unknown>).country)].filter(Boolean).join(', ')
     : text(item.location);
-  const company = text(item.company) ?? text(item.company_name) ?? (source === 'egig' ? 'eGig listing' : source);
-  const skills = Array.isArray(item.skills) ? item.skills.filter((value): value is string => typeof value === 'string') : undefined;
+  const company = text(item.company) ?? text(item.company_name);
+  const list = (value: unknown) => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : undefined;
   return {
-    sourceJobId: text(item.id) ?? applicationUrl,
+    sourceJobId: textOrNumber(item.id) ?? applicationUrl,
+    companyId: textOrNumber(item.companyId) ?? textOrNumber(item.company_id),
     title,
     companyName: company,
-    location: location || 'India',
-    country: text(item.country) ?? (source === '101careers' || source === 'egig' ? 'India' : undefined),
-    countryCode: text(item.countryCode) ?? (source === '101careers' || source === 'egig' ? 'IN' : undefined),
+    jobUrl,
+    applicationUrl,
+    location: location || undefined,
+    secondaryLocations: list(item.secondary_locations) ?? list(item.secondaryLocations),
+    country: text(item.country),
+    countryCode: text(item.countryCode) ?? text(item.country_code),
     description: text(item.description) ?? text(item.summary),
     department: text(item.category),
+    team: text(item.team),
     workMode: mode(item.work_mode ?? item.workModel ?? item.remote),
     employmentType: jobType(item.employment_type ?? item.job_type),
     seniority: text(item.seniority),
-    requiredExperience: text(item.experience),
-    requiredSkills: skills,
-    qualifications: Array.isArray(item.qualifications) ? item.qualifications.filter((value): value is string => typeof value === 'string') : undefined,
-    compensation: text(item.salary) ?? text(item.salary_label),
-    currency: text(item.salary_currency),
-    applicationUrl,
+    requiredExperience: textOrNumber(item.experience),
+    requiredSkills: list(item.required_skills) ?? list(item.requiredSkills),
+    skills: list(item.skills),
+    preferredSkills: list(item.preferred_skills) ?? list(item.preferredSkills),
+    tags: list(item.tags),
+    qualifications: list(item.qualifications),
+    requiredQualifications: list(item.required_qualifications) ?? list(item.requiredQualifications),
+    preferredQualifications: list(item.preferred_qualifications) ?? list(item.preferredQualifications),
+    compensation: textOrNumber(item.salary) ?? text(item.salary_label),
+    currency: textOrNumber(item.salary_currency),
     publishedAt: text(item.posted_at) ?? text(item.published_at),
     updatedAt: text(item.updated_at),
+    isActive: typeof item.is_active === 'boolean' ? item.is_active : undefined,
   };
 }
 

@@ -3,15 +3,16 @@ import { Alert, Pressable, StyleSheet, Text } from 'react-native';
 import { AuthButton } from '../components/AuthButton';
 import { AuthTextInput } from '../components/AuthTextInput';
 import { SocialAuthButtons } from '../components/SocialAuthButtons';
-import { getAuthErrorMessage, getFirebaseErrorCode, registerWithEmail, validateEmail, validatePassword } from '../services/auth';
+import { getAuthErrorCode, getAuthErrorMessage, registerWithEmail, validateEmail, validatePassword } from '../services/supabaseAuth';
 import { AuthLayout } from './AuthLayout';
 import { colors } from '../theme';
 
 type SignupScreenProps = {
   onSwitchToLogin: () => void;
+  onVerificationPending: (email: string) => void;
 };
 
-export function SignupScreen({ onSwitchToLogin }: SignupScreenProps) {
+export function SignupScreen({ onSwitchToLogin, onVerificationPending }: SignupScreenProps) {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -39,10 +40,11 @@ export function SignupScreen({ onSwitchToLogin }: SignupScreenProps) {
     setIsLoading(true);
     try {
       await registerWithEmail(email, password);
+      onVerificationPending(email.trim());
       Alert.alert('Verify your email', 'We sent a verification link to your email address. Verify it, then return here to continue.');
     } catch (error) {
-      const code = getFirebaseErrorCode(error);
-      setFormError(getAuthErrorMessage(code));
+      const code = getAuthErrorCode(error);
+      setFormError(error instanceof Error ? error.message : getAuthErrorMessage(code));
     } finally {
       setIsLoading(false);
     }

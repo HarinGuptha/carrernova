@@ -6,6 +6,7 @@ export type ExtractedProfile = {
   experience: string[];
   projects: string[];
   certifications?: string[];
+  extractionSource?: 'local_fallback';
 };
 
 const skillVocabulary = [
@@ -14,7 +15,9 @@ const skillVocabulary = [
   'Machine Learning', 'NLP', 'Git', 'GitHub', 'AWS', 'Docker',
 ];
 
-const sectionAliases: Record<string, keyof Pick<ExtractedProfile, 'education' | 'experience' | 'projects'>> = {
+type ResumeSection = 'education' | 'experience' | 'projects' | 'skills' | 'certifications';
+
+const sectionAliases: Record<string, ResumeSection> = {
   education: 'education',
   'educational qualifications': 'education',
   'academic background': 'education',
@@ -36,6 +39,13 @@ const sectionAliases: Record<string, keyof Pick<ExtractedProfile, 'education' | 
   'capstone project': 'projects',
   'key projects': 'projects',
   'selected projects': 'projects',
+  skills: 'skills',
+  'technical skills': 'skills',
+  'core skills': 'skills',
+  technologies: 'skills',
+  certifications: 'certifications',
+  certificates: 'certifications',
+  'professional certifications': 'certifications',
 };
 const otherSectionHeadings = new Set([
   'summary',
@@ -132,8 +142,14 @@ export function prepareResumeTextForAi(text: string, maxCharacters = 20000) {
 
 export function extractResumeSections(text: string) {
   const lines = text.split(/\r?\n/);
-  const sections: Record<string, string[]> = { education: [], experience: [], projects: [] };
-  let activeSection: keyof typeof sections | null = null;
+  const sections: Record<ResumeSection, string[]> = {
+    education: [],
+    experience: [],
+    projects: [],
+    skills: [],
+    certifications: [],
+  };
+  let activeSection: ResumeSection | null = null;
 
   for (const line of lines) {
     const heading = normalizeSectionHeading(line);
@@ -156,7 +172,13 @@ export function extractResumeProfile(text: string): ExtractedProfile {
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   const sections = extractResumeSections(text);
   const lowerText = text.toLowerCase();
-  const skills = skillVocabulary.filter((skill) => lowerText.includes(skill.toLowerCase()));
+  const listedSkills = sections.skills
+    .flatMap((line) => line.split(/[,;|]/))
+    .map((skill) => skill.trim())
+    .filter(Boolean);
+  const skills = listedSkills.length
+    ? [...new Map(listedSkills.map((skill) => [skill.toLowerCase(), skill])).values()]
+    : skillVocabulary.filter((skill) => lowerText.includes(skill.toLowerCase()));
 
   return {
     fullName: lines[0]?.slice(0, 120) ?? '',
@@ -165,7 +187,7 @@ export function extractResumeProfile(text: string): ExtractedProfile {
     education: sections.education,
     experience: sections.experience,
     projects: sections.projects,
-    certifications: [],
+    certifications: sections.certifications,
   };
 }
 

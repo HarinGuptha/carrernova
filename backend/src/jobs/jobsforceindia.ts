@@ -17,10 +17,12 @@ export type IndiaSearchCriteria = {
 };
 
 type JobsForceResult = {
-  id?: string;
+  id?: string | number;
+  companyId?: string;
+  secondary_locations?: string[];
   title?: string;
   hiring?: { type?: string; name?: string; employer?: string; display?: string };
-  location?: { city?: string; state?: string; country?: string; remote?: boolean };
+  location?: { city?: string; state?: string; country?: string; remote?: boolean; secondary_locations?: string[] };
   work_mode?: string;
   job_type?: string;
   category?: string;
@@ -35,12 +37,17 @@ type JobsForceResult = {
   qualifications?: string[];
   skills?: string[];
   skills_preferred?: string[];
+  requiredSkills?: string[];
+  requiredQualifications?: string[];
+  preferredQualifications?: string[];
+  tags?: string[];
+  seniority?: string;
+  is_active?: boolean;
 };
 
 function isIndia(criteria: IndiaSearchCriteria) {
-  return criteria.countryCode?.toUpperCase() === 'IN'
-    || criteria.country?.trim().toLowerCase() === 'india'
-    || Boolean(criteria.city || criteria.state);
+  return criteria.countryCode?.trim().toUpperCase() === 'IN'
+    || criteria.country?.trim().toLowerCase() === 'india';
 }
 
 function normalizeWorkMode(value?: string) {
@@ -70,35 +77,47 @@ function experienceYears(value?: string) {
   return match?.[0];
 }
 
-function toRawJob(item: JobsForceResult): RawJob | null {
-  if (!item.id || !item.title || !item.url) return null;
+export function toRawJob(item: JobsForceResult): RawJob | null {
+  const jobUrl = item.url;
+  const applicationUrl = item.apply_url ?? item.url;
+  if (!item.title || (!jobUrl && !applicationUrl)) return null;
   const hiringName = item.hiring?.type === 'agency'
-    ? item.hiring.display ?? 'JobsForce India (confidential client)'
-    : item.hiring?.employer ?? item.hiring?.name ?? 'JobsForce India';
-  const location = [item.location?.city, item.location?.state, item.location?.country].filter(Boolean).join(', ') || 'India';
+    ? item.hiring.display
+    : item.hiring?.employer ?? item.hiring?.name;
+  const location = [item.location?.city, item.location?.state, item.location?.country].filter(Boolean).join(', ');
   const salary = item.salary?.label
-    ?? (item.salary?.min || item.salary?.max ? `${item.salary.min ?? ''} - ${item.salary.max ?? ''}` : undefined);
+    ?? (item.salary?.min !== undefined || item.salary?.max !== undefined
+      ? `${item.salary.min ?? ''} - ${item.salary.max ?? ''}`
+      : undefined);
   return {
-    sourceJobId: item.id,
+    sourceJobId: item.id === undefined ? undefined : String(item.id),
+    companyId: item.companyId,
     title: item.title,
     companyName: hiringName,
-    location,
-    country: item.location?.country ?? 'India',
-    countryCode: 'IN',
+    jobUrl,
+    applicationUrl,
+    location: location || undefined,
+    secondaryLocations: item.secondary_locations ?? item.location?.secondary_locations,
+    country: item.location?.country,
+    countryCode: item.location?.country?.toLowerCase() === 'india' ? 'IN' : undefined,
     description: item.description ?? item.summary,
     department: item.category,
-    workMode: normalizeWorkMode(item.work_mode),
+    workMode: normalizeWorkMode(item.work_mode ?? (item.location?.remote ? 'remote' : undefined)),
     employmentType: normalizeJobType(item.job_type),
-    seniority: item.experience?.label,
+    seniority: item.seniority,
     requiredExperience: item.experience?.label,
-    requiredSkills: item.skills,
+    requiredSkills: item.requiredSkills,
+    skills: item.skills,
     preferredSkills: item.skills_preferred,
+    tags: item.tags,
     qualifications: item.qualifications,
+    requiredQualifications: item.requiredQualifications,
+    preferredQualifications: item.preferredQualifications,
     compensation: salary,
     currency: item.salary?.currency,
-    applicationUrl: item.apply_url ?? item.url,
     publishedAt: item.posted_date,
     updatedAt: item.valid_through,
+    isActive: item.is_active,
   };
 }
 
@@ -140,12 +159,12 @@ export async function fetchJobsForceIndiaJobs(criteria: IndiaSearchCriteria): Pr
     if (jobType) params.set('job_type', jobType);
     if (experience) params.set('experience_years', experience);
     (await search(params)).forEach((job) => {
-      if (job.id) results.set(job.id, job);
+      if (job.id) results.set(String(job.id), job);
     });
   }
   const jobs: RawJob[] = [];
   for (const summary of results.values()) {
-    const details = await fetchDetails(summary.id ?? '');
+    const details = await fetchDetails(String(summary.id ?? ''));
     const job = toRawJob({ ...summary, ...details });
     if (job) jobs.push(job);
   }

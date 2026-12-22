@@ -7,6 +7,7 @@ export type CandidatePreferences = {
   location: string;
   workMode: string;
   experienceLevel: string;
+  employmentType?: string;
   locationDetails?: {
     displayName: string;
     country: string;

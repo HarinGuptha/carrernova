@@ -1,15 +1,17 @@
 export type JobSource = 'greenhouse' | 'lever' | 'ashby' | 'himalayas' | 'remoteok' | 'jobicy' | 'remotive' | 'jobsforceindia' | 'activevacancies' | '101careers' | 'egig' | 'remoshift' | 'company';
-export type WorkMode = 'remote' | 'hybrid' | 'onsite' | 'unknown';
-export type EmploymentType = 'full-time' | 'part-time' | 'internship' | 'contract' | 'unknown';
+export type WorkMode = 'remote' | 'hybrid' | 'onsite' | 'unknown' | (string & {});
+export type EmploymentType = 'full-time' | 'part-time' | 'internship' | 'contract' | 'unknown' | (string & {});
 
 export type Job = {
   id: string;
   source: JobSource;
   sourceJobId: string;
-  companyId: string;
-  companyName: string;
+  companyId?: string;
+  companyName?: string;
   title: string;
-  location: string;
+  jobUrl?: string;
+  applicationUrl?: string;
+  location?: string;
   country?: string;
   countryCode?: string;
   secondaryLocations?: string[];
@@ -22,11 +24,14 @@ export type Job = {
   seniority?: string;
   requiredExperience?: string;
   requiredSkills: string[];
+  skills?: string[];
   preferredSkills?: string[];
+  tags?: string[];
   qualifications?: string[];
+  requiredQualifications?: string[];
+  preferredQualifications?: string[];
   compensation?: string;
   currency?: string;
-  applicationUrl: string;
   publishedAt?: string;
   updatedAt?: string;
   fetchedAt: string;
@@ -35,8 +40,8 @@ export type Job = {
 };
 
 export type CompanySourceConfig = {
-  companyId: string;
-  companyName: string;
+  companyId?: string;
+  companyName?: string;
   source: Exclude<JobSource, 'company'>;
   boardIdentifier: string;
   enabled: boolean;
@@ -47,8 +52,11 @@ export type CompanySourceConfig = {
 
 export type RawJob = {
   sourceJobId?: string;
+  companyId?: string;
   title?: string;
   companyName?: string;
+  jobUrl?: string;
+  applicationUrl?: string;
   location?: string;
   country?: string;
   countryCode?: string;
@@ -62,11 +70,15 @@ export type RawJob = {
   seniority?: string;
   requiredExperience?: string;
   requiredSkills?: string[];
-  applicationUrl?: string;
+  skills?: string[];
   preferredSkills?: string[];
+  tags?: string[];
   qualifications?: string[];
+  requiredQualifications?: string[];
+  preferredQualifications?: string[];
   compensation?: string;
   currency?: string;
   publishedAt?: string;
   updatedAt?: string;
+  isActive?: boolean;
 };

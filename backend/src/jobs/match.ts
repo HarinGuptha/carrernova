@@ -1,9 +1,6 @@
-import { getFirestore, FieldValue } from 'firebase-admin/firestore';
-import { fetchConfiguredJobs } from './ingest';
-import type { IndiaSearchCriteria } from './jobsforceindia';
 import type { Job } from './types';
 
-type CandidateData = {
+export type CandidateData = {
   reviewedProfile?: {
     skills?: string[];
     education?: string[];
@@ -26,8 +23,12 @@ type CandidateData = {
 };
 
 type MatchDiagnostics = {
+  locationRejected: number;
   locationEligible: number;
+  workModeRejected: number;
   workModeEligible: number;
+  roleDomainRejected: number;
+  experienceRejected: number;
   domainRelevant: number;
   roleRelevant: number;
   experienceCompatible: number;
@@ -52,10 +53,12 @@ export type JobRecommendation = {
   missingSkills: string[];
   matchReasons: string[];
   source: Job['source'];
-  companyId: string;
-  companyName: string;
+  companyId?: string;
+  companyName?: string;
   title: string;
-  location: string;
+  jobUrl?: string;
+  applicationUrl?: string;
+  location?: string;
   country?: string;
   countryCode?: string;
   secondaryLocations?: string[];
@@ -66,22 +69,21 @@ export type JobRecommendation = {
   requiredExperience?: string;
   description: string;
   requiredSkills: string[];
+  skills?: string[];
   preferredSkills?: string[];
+  tags?: string[];
   qualifications?: string[];
+  requiredQualifications?: string[];
+  preferredQualifications?: string[];
   compensation?: string;
   currency?: string;
-  applicationUrl: string;
   searchText: string;
   sourceJobId: string;
   fetchedAt: string;
   isActive: boolean;
   publishedAt?: string;
-  updatedAt?: string | FirebaseFirestore.FieldValue;
-  createdAt?: FirebaseFirestore.FieldValue;
-  generatedAt: FirebaseFirestore.FieldValue;
+  updatedAt?: string;
 };
-
-const activeGenerations = new Map<string, Promise<number>>();
 
 function text(value: unknown) {
   return typeof value === 'string' ? value.trim().toLowerCase().replace(/\s+/g, ' ') : '';
@@ -118,8 +120,8 @@ const domainTerms: Record<string, string[]> = {
   sales: ['sales', 'account executive', 'business development', 'partnerships'],
 };
 
-function normalizedLocation(value: string) {
-  return text(value)
+function normalizedLocation(value?: string) {
+  return text(value ?? '')
     .replace(/\bunited states of america\b|\bunited states\b|\busa\b|\bus\b|\bamerica\b/g, 'united states')
     .replace(/\b(remote|hybrid|on[- ]?site|office)\b/g, ' ')
     .replace(/[|/,-]/g, ' ')
@@ -128,16 +130,31 @@ function normalizedLocation(value: string) {
 }
 
 function countryMatches(candidateCountry: string, jobLocation: string, jobCountry: string, jobCountryCode: string) {
-  if (!candidateCountry) return false;
-  if (jobCountry.includes(candidateCountry) || jobLocation.includes(candidateCountry)) return true;
-  if (candidateCountry === 'india') {
-    return jobCountryCode === 'in' || jobLocation.includes('bengaluru') || jobLocation.includes('bangalore')
-      || jobLocation.includes('hyderabad') || jobLocation.includes('mumbai') || jobLocation.includes('pune')
-      || jobLocation.includes('delhi') || jobLocation.includes('gurugram') || jobLocation.includes('gurgaon')
-      || jobLocation.includes('noida') || jobLocation.includes('chennai') || jobLocation.includes('kolkata')
-      || jobLocation.includes('ahmedabad') || jobLocation.includes('visakhapatnam');
-  }
+  const country = canonicalCountry(candidateCountry);
+  const postingCountry = canonicalCountry(jobCountry);
+  if (!country) return false;
+  if (country === postingCountry || jobLocation.includes(country)) return true;
+  if (country === 'united kingdom') return /\b(uk|gb|england|scotland|wales|northern ireland)\b/.test(jobLocation);
+  if (country === 'india') return jobCountryCode === 'in';
   return false;
+}
+
+function canonicalCountry(value: string) {
+  const normalized = text(value).replace(/[.]/g, '');
+  if (['england', 'scotland', 'wales', 'northern ireland', 'uk', 'gb', 'great britain', 'united kingdom'].includes(normalized)) {
+    return 'united kingdom';
+  }
+  if (['usa', 'us', 'united states', 'united states of america'].includes(normalized)) return 'united states';
+  return normalized;
+}
+
+function countryFromCode(value: string) {
+  const countries: Record<string, string> = {
+    gb: 'united kingdom',
+    in: 'india',
+    us: 'united states',
+  };
+  return countries[value] ?? '';
 }
 
 function locationMatches(candidateLocation: string, jobLocation: string, jobWorkMode: string) {
@@ -150,13 +167,44 @@ function locationMatches(candidateLocation: string, jobLocation: string, jobWork
 }
 
 function preferredWorkModes(value: string) {
-  if (!value || value.includes('any work mode') || value === 'any') return [];
+  if (!value || value.includes('any work mode') || value.includes('flexible') || value === 'any') return [];
   return value.split(/[,/&]| or /i).map((item) => {
     const mode = text(item);
-    if (mode.includes('work from home') || mode.includes('wfh')) return 'remote';
+    if (mode.includes('work from home') || mode.includes('work from anywhere') || mode.includes('wfh')) return 'remote';
     if (mode.includes('on-site') || mode.includes('onsite')) return 'onsite';
     return mode;
   }).filter(Boolean);
+}
+
+function experiencePreferenceBand(value: string) {
+  const normalized = text(value).replace(/[–—]/g, '-');
+  if (normalized.includes('student') || normalized.includes('no experience') || normalized.includes('fresher')) {
+    return { level: 0, maximumYears: 0 };
+  }
+  const range = normalized.match(/(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)/);
+  if (range) {
+    const maximumYears = Number(range[2]);
+    return { level: maximumYears <= 2 ? 0 : maximumYears <= 5 ? 1 : maximumYears <= 10 ? 2 : 3, maximumYears };
+  }
+  const plus = normalized.match(/(\d+(?:\.\d+)?)\s*\+/);
+  if (plus) {
+    const minimumYears = Number(plus[1]);
+    return { level: minimumYears >= 10 ? 3 : minimumYears >= 5 ? 2 : minimumYears >= 2 ? 1 : 0, maximumYears: Number.POSITIVE_INFINITY };
+  }
+  if (normalized.includes('entry') || normalized.includes('junior')) return { level: 0, maximumYears: 2 };
+  if (normalized.includes('mid')) return { level: 1, maximumYears: 5 };
+  if (normalized.includes('senior')) return { level: 2, maximumYears: 10 };
+  if (normalized.includes('lead') || normalized.includes('principal')) return { level: 3, maximumYears: Number.POSITIVE_INFINITY };
+  return undefined;
+}
+
+function jobSeniorityBand(value: string) {
+  const normalized = text(value);
+  if (/\b(intern|student|graduate|entry|junior|associate)\b/.test(normalized)) return 0;
+  if (/\bmid(?:dle)?(?:[- ]level)?\b/.test(normalized)) return 1;
+  if (/\b(senior|staff|principal)\b/.test(normalized)) return 2;
+  if (/\b(lead|director|executive|manager)\b/.test(normalized)) return 3;
+  return undefined;
 }
 
 function experienceYears(candidate: CandidateData) {
@@ -173,8 +221,8 @@ function experienceYears(candidate: CandidateData) {
 }
 
 function requiredExperienceYears(job: Job) {
-  const matches = [...text(`${job.title} ${job.description}`).matchAll(/(\d+)\s*(?:-|to)\s*(\d+)|(\d+)\s*\+?\s*(?:years?|yrs?)/g)];
-  return matches.reduce((max, match) => Math.max(max, Number(match[2] ?? match[3] ?? match[1] ?? 0)), 0);
+  const matches = [...text(job.requiredExperience).matchAll(/(\d+)\s*(?:-|to)\s*(\d+)|(\d+)\s*\+?\s*(?:years?|yrs?)/g)];
+  return matches.reduce((max, match) => Math.max(max, Number(match[1] ?? match[3] ?? 0)), 0);
 }
 
 function domainMatch(domain: string, jobText: string) {
@@ -193,12 +241,12 @@ function roleMatch(role: string, title: string) {
     || canonical.split(/\s+/).some((term) => term.length > 2 && containsTerm(normalizedTitle, term));
 }
 
-function scoreJob(
+export function scoreJob(
   job: Job,
   candidate: CandidateData,
   diagnostics?: MatchDiagnostics,
   breakdown?: ScoreBreakdown,
-): Omit<JobRecommendation, 'generatedAt'> | null {
+): JobRecommendation | null {
   const profile = candidate.reviewedProfile ?? {};
   const preferences = candidate.preferences ?? {};
   const jobText = text([job.title, job.description, job.department, job.location, job.country, job.remoteEligibility].join(' '));
@@ -212,8 +260,10 @@ function scoreJob(
   const reasons: string[] = [];
   let score = 0;
   const candidateLocation = text(preferences.locationDetails?.city || preferences.location);
-  const candidateCountry = text(preferences.locationDetails?.country || '');
-  const candidateCountryCode = text(preferences.locationDetails?.countryCode);
+  const candidateCountryCode = text(preferences.locationDetails?.countryCode).toLowerCase();
+  const candidateCountry = text(preferences.locationDetails?.country)
+    || countryFromCode(candidateCountryCode)
+    || text(preferences.location);
   const hasSpecificCity = Boolean(preferences.locationDetails?.city);
   const jobLocation = normalizedLocation(job.location);
   const modes = preferredWorkModes(text(preferences.workMode));
@@ -221,29 +271,51 @@ function scoreJob(
   const hasLocationPreference = Boolean(candidateLocation);
   const hasModePreference = modes.length > 0;
   const jobCountry = normalizedLocation(job.country ?? '');
-  const jobLocationText = normalizedLocation([job.location, job.country].filter(Boolean).join(' '));
-  const locationMatch = locationMatches(candidateLocation, jobLocationText, jobMode)
-    || (!hasSpecificCity && countryMatches(candidateCountry, jobLocationText, jobCountry, text(job.countryCode)))
-    || (jobMode === 'remote' && countryMatches(candidateCountry, jobLocationText, jobCountry, text(job.countryCode)))
-    || (!hasSpecificCity && Boolean(candidateCountryCode && text(job.countryCode) === candidateCountryCode))
-    || (jobMode === 'remote' && Boolean(candidateCountryCode && text(job.countryCode) === candidateCountryCode));
+  const jobLocationText = normalizedLocation([job.location, ...(job.secondaryLocations ?? []), job.country].filter(Boolean).join(' '));
+  const jobCountryCode = text(job.countryCode).toLowerCase();
+  const countryCodeMismatch = Boolean(candidateCountryCode && jobCountryCode && jobCountryCode !== candidateCountryCode);
+  const countryCodesAgree = Boolean(candidateCountryCode && jobCountryCode && jobCountryCode === candidateCountryCode);
+  const remoteCountryMismatch = Boolean(
+    (preferences.locationDetails?.country || candidateCountryCode)
+      && jobCountry
+      && !countryCodesAgree
+      && !countryMatches(candidateCountry, jobCountry, jobCountry, jobCountryCode),
+  );
+  const localLocationMatch = !countryCodeMismatch && (
+    locationMatches(candidateLocation, jobLocationText, jobMode)
+      || (!hasSpecificCity && countryMatches(candidateCountry, jobLocationText, jobCountry, jobCountryCode))
+      || (!hasSpecificCity && Boolean(candidateCountryCode && jobCountryCode === candidateCountryCode))
+  );
+  const remoteEligibility = text(job.remoteEligibility);
+  const remoteWorldwide = /\b(worldwide|global|anywhere|location independent)\b/.test(remoteEligibility);
+  const remoteLocationMatch = jobMode === 'remote' && (
+    remoteWorldwide
+      || (remoteEligibility
+        ? locationMatches(candidateLocation, remoteEligibility, jobMode)
+          || countryMatches(candidateCountry, remoteEligibility, remoteEligibility, jobCountryCode)
+        : !countryCodeMismatch && !remoteCountryMismatch)
+  );
+  const locationMatch = jobMode === 'remote' ? remoteLocationMatch : localLocationMatch;
   const modeMatch = modes.includes(jobMode) || (jobMode === 'remote' && modes.includes('remote'));
   const targetRole = canonicalRole(preferences.targetRole ?? '');
   const roleRelevant = roleMatch(targetRole, job.title);
   const domain = canonicalDomain(preferences.domain ?? '');
   const domainRelevant = !domain || domainMatch(domain, jobText);
 
-  if (hasLocationPreference && !locationMatch && jobMode !== 'remote') {
+  if (hasLocationPreference && !locationMatch) {
+    if (diagnostics) diagnostics.locationRejected += 1;
     if (breakdown) breakdown.finalScore = null;
     return null;
   }
   if (diagnostics) diagnostics.locationEligible += 1;
-  if (hasModePreference && !modeMatch && jobMode !== 'unknown') {
+  if (hasModePreference && !modeMatch) {
+    if (diagnostics) diagnostics.workModeRejected += 1;
     if (breakdown) breakdown.finalScore = null;
     return null;
   }
   if (diagnostics) diagnostics.workModeEligible += 1;
   if ((targetRole && !roleRelevant || domain && !domainRelevant) && !skillRelevant) {
+    if (diagnostics) diagnostics.roleDomainRejected += 1;
     if (breakdown) breakdown.finalScore = null;
     return null;
   }
@@ -317,16 +389,21 @@ function scoreJob(
   const experienceLevel = text(preferences.experienceLevel);
   const candidateYears = experienceYears(candidate);
   const requiredYears = requiredExperienceYears(job);
-  if (experienceLevel.includes('fresh') || experienceLevel.includes('entry')) {
-    if (requiredYears <= 1) {
-      if (diagnostics) diagnostics.experienceCompatible += 1;
-      score += 3;
-      if (breakdown) breakdown.experienceScore = 3;
-      reasons.push('Suitable for early-career experience');
-    } else {
-      if (breakdown) breakdown.finalScore = null;
-      return null;
-    }
+  const experienceBand = experiencePreferenceBand(experienceLevel);
+  const jobBand = jobSeniorityBand(job.seniority || job.title);
+  if (experienceBand && (
+    (jobBand !== undefined && jobBand > experienceBand.level)
+      || requiredYears > experienceBand.maximumYears
+  )) {
+    if (diagnostics) diagnostics.experienceRejected += 1;
+    if (breakdown) breakdown.finalScore = null;
+    return null;
+  }
+  if (experienceLevel.includes('fresh') || experienceLevel.includes('entry') || experienceBand?.level === 0) {
+    if (diagnostics) diagnostics.experienceCompatible += 1;
+    score += 3;
+    if (breakdown) breakdown.experienceScore = 3;
+    reasons.push('Suitable for early-career experience');
   } else if (requiredYears > 0 && candidateYears >= requiredYears) {
     if (diagnostics) diagnostics.experienceCompatible += 1;
     score += 5;
@@ -364,10 +441,12 @@ function scoreJob(
     missingSkills,
     matchReasons: reasons,
     source: job.source,
-    companyId: job.companyId,
-    companyName: job.companyName,
+    ...(job.companyId ? { companyId: job.companyId } : {}),
+    ...(job.companyName ? { companyName: job.companyName } : {}),
     title: job.title,
-    location: job.location,
+    ...(job.jobUrl ? { jobUrl: job.jobUrl } : {}),
+    ...(job.applicationUrl ? { applicationUrl: job.applicationUrl } : {}),
+    ...(job.location ? { location: job.location } : {}),
     ...(job.country ? { country: job.country } : {}),
     ...(job.countryCode ? { countryCode: job.countryCode } : {}),
     ...(job.secondaryLocations ? { secondaryLocations: job.secondaryLocations } : {}),
@@ -378,11 +457,14 @@ function scoreJob(
     ...(job.requiredExperience ? { requiredExperience: job.requiredExperience } : {}),
     description: job.description,
     requiredSkills: job.requiredSkills,
+    ...(job.skills ? { skills: job.skills } : {}),
     ...(job.preferredSkills ? { preferredSkills: job.preferredSkills } : {}),
+    ...(job.tags ? { tags: job.tags } : {}),
     ...(job.qualifications ? { qualifications: job.qualifications } : {}),
+    ...(job.requiredQualifications ? { requiredQualifications: job.requiredQualifications } : {}),
+    ...(job.preferredQualifications ? { preferredQualifications: job.preferredQualifications } : {}),
     ...(job.compensation ? { compensation: job.compensation } : {}),
     ...(job.currency ? { currency: job.currency } : {}),
-    applicationUrl: job.applicationUrl,
     searchText: job.searchText,
     sourceJobId: job.sourceJobId,
     fetchedAt: job.fetchedAt,
@@ -392,90 +474,31 @@ function scoreJob(
   };
 }
 
-async function generateUserRecommendationsUnlocked(uid: string, candidate: CandidateData) {
-  const firestore = getFirestore();
-  const preferences = candidate.preferences ?? {};
-  const profile = candidate.reviewedProfile ?? {};
-  const indiaCriteria: IndiaSearchCriteria = {
-    countryCode: preferences.locationDetails?.countryCode,
-    country: preferences.locationDetails?.country,
-    city: preferences.locationDetails?.city,
-    targetRole: preferences.targetRole,
-    domain: preferences.domain,
-    skills: profile.skills,
-  };
-  const { jobs, failures } = await fetchConfiguredJobs(indiaCriteria);
-  console.log(`[Jobs] candidate jobs after eligibility: ${jobs.length}`);
-  if (failures.length) console.log(`[Jobs] source failures: ${failures.join(', ')}`);
+type RecommendationBuildResult = {
+  recommendations: JobRecommendation[];
+  diagnostics: MatchDiagnostics;
+  sourceEligible: Map<string, number>;
+  sourceRelevant: Map<string, number>;
+  companyCounts: Map<string, number>;
+  scoredRecommendationCount: number;
+};
+
+export function buildPersonalizedRecommendations(
+  candidate: CandidateData,
+  jobs: Job[],
+): RecommendationBuildResult {
   const diagnostics: MatchDiagnostics = {
+    locationRejected: 0,
     locationEligible: 0,
+    workModeRejected: 0,
     workModeEligible: 0,
+    roleDomainRejected: 0,
+    experienceRejected: 0,
     domainRelevant: 0,
     roleRelevant: 0,
     experienceCompatible: 0,
     skillRelevant: 0,
   };
-  const candidateLocation = text(preferences.location);
-  const activeJobsWithLocation = jobs.filter((job) => Boolean(normalizedLocation(job.location))).length;
-  const candidateLocationJobs = jobs.filter((job) => locationMatches(
-    candidateLocation,
-    normalizedLocation(job.location),
-    text(job.workMode),
-  )).length;
-  const indiaJobs = jobs.filter((job) => /\bindia\b/i.test(job.location)).length;
-  const hyderabadJobs = jobs.filter((job) => /\bhyderabad\b/i.test(job.location)).length;
-  const jobsWithWorkMode = jobs.filter((job) => Boolean(text(job.workMode))).length;
-  console.log('[Match] candidate preferences:', {
-    location: preferences.location ?? '',
-    domain: preferences.domain ?? '',
-    targetRole: preferences.targetRole ?? '',
-    workMode: preferences.workMode ?? '',
-    experienceLevel: preferences.experienceLevel ?? '',
-    skills: list(profile.skills),
-    resumeEvidenceCounts: {
-      experience: list(profile.experience).length,
-      education: list(profile.education).length,
-      projects: list(profile.projects).length,
-      certifications: list(profile.certifications).length,
-    },
-  });
-  console.log('[Match] normalized candidate criteria:', {
-    targetRole: text(preferences.targetRole),
-    domain: text(preferences.domain),
-    dreamCompany: text(preferences.dreamCompany),
-    location: normalizedLocation(candidateLocation),
-    workMode: preferredWorkModes(text(preferences.workMode)),
-    experienceLevel: text(preferences.experienceLevel),
-    parsedExperienceYears: experienceYears(candidate),
-    skills: list(profile.skills),
-  });
-  console.log(`[Match] targetRole=${preferences.targetRole ?? ''}`);
-  console.log(`[Match] domain=${preferences.domain ?? ''}`);
-  console.log(`[Match] dreamCompany=${preferences.dreamCompany ?? ''}`);
-  console.log(`[Match] location=${preferences.location ?? ''}`);
-  console.log(`[Match] workMode=${preferences.workMode ?? ''}`);
-  console.log(`[Match] experienceLevel=${preferences.experienceLevel ?? ''}`);
-  const diagnosticJobs = [...new Map(jobs.map((job) => [job.companyName, job])).values()].slice(0, 20);
-  diagnosticJobs.forEach((job) => {
-    const breakdown: ScoreBreakdown = {
-      roleScore: 0,
-      domainScore: 0,
-      locationScore: 0,
-      workModeScore: 0,
-      experienceScore: 0,
-      skillScore: 0,
-      companyPreferenceScore: 0,
-      finalScore: null,
-    };
-    scoreJob(job, candidate, undefined, breakdown);
-    console.log('[Match] candidate job score:', {
-      company: job.companyName,
-      title: job.title,
-      location: job.location,
-      workMode: job.workMode,
-      ...breakdown,
-    });
-  });
   const sourceEligible = new Map<string, number>();
   const sourceRelevant = new Map<string, number>();
   const scoredRecommendations = jobs
@@ -489,174 +512,39 @@ async function generateUserRecommendationsUnlocked(uid: string, candidate: Candi
       }
       return recommendation;
     })
-    .filter((recommendation): recommendation is Omit<JobRecommendation, 'generatedAt'> => recommendation !== null && recommendation.matchScore >= 20)
-    .sort((left, right) => right.matchScore - left.matchScore)
-  sourceEligible.forEach((count, source) => console.log(`[Jobs] source eligible: ${source}: ${count}`));
-  sourceRelevant.forEach((count, source) => console.log(`[Jobs] source relevant: ${source}: ${count}`));
-  console.log(`[Jobs] scored jobs: ${scoredRecommendations.length}`);
-  const companyCounts = new Map<string, number>();
+    .filter((recommendation): recommendation is JobRecommendation => (
+      recommendation !== null && recommendation.matchScore >= 20
+    ))
+    .sort((left, right) => right.matchScore - left.matchScore);
   const jobsById = new Map(jobs.map((job) => [job.id, job]));
   const remainingRecommendations = [...scoredRecommendations];
-  const recommendations: Omit<JobRecommendation, 'generatedAt'>[] = [];
+  const recommendations: JobRecommendation[] = [];
+  const companyCounts = new Map<string, number>();
+
   while (remainingRecommendations.length && recommendations.length < 100) {
     remainingRecommendations.sort((left, right) => {
-      const leftCompany = jobsById.get(left.jobId)?.companyName ?? 'Unknown';
-      const rightCompany = jobsById.get(right.jobId)?.companyName ?? 'Unknown';
+      const leftJob = jobsById.get(left.jobId);
+      const rightJob = jobsById.get(right.jobId);
+      const leftCompany = leftJob?.companyId ?? leftJob?.companyName ?? leftJob?.source ?? '';
+      const rightCompany = rightJob?.companyId ?? rightJob?.companyName ?? rightJob?.source ?? '';
       const leftScore = left.matchScore - Math.min((companyCounts.get(leftCompany) ?? 0) * 2, 8);
       const rightScore = right.matchScore - Math.min((companyCounts.get(rightCompany) ?? 0) * 2, 8);
       return rightScore - leftScore || right.matchScore - left.matchScore || left.jobId.localeCompare(right.jobId);
     });
     const recommendation = remainingRecommendations.shift();
     if (!recommendation) break;
-    const company = jobsById.get(recommendation.jobId)?.companyName ?? 'Unknown';
+    const companyJob = jobsById.get(recommendation.jobId);
+    const company = companyJob?.companyId ?? companyJob?.companyName ?? companyJob?.source ?? '';
     companyCounts.set(company, (companyCounts.get(company) ?? 0) + 1);
     recommendations.push(recommendation);
   }
 
-  console.log('[Match] recommendations generated:', recommendations.length);
-  console.log(`[Jobs] final recommendations: ${recommendations.length}`);
-  console.log('[Jobs] recommendation companies:');
-  [...companyCounts.entries()].sort(([left], [right]) => left.localeCompare(right))
-    .forEach(([company, count]) => console.log(`${company}: ${count}`));
-  const recommendationCollectionPath = `users/${uid}/jobRecommendations`;
-  const existingSnapshot = await firestore.collection(recommendationCollectionPath).get();
-  console.log('[Match] existing recommendations loaded:', {
-    uid,
-    path: recommendationCollectionPath,
-    count: existingSnapshot.size,
-  });
-  const nextIds = new Set(recommendations.map((recommendation) => recommendation.jobId));
-  const batch = firestore.batch();
-
-  const firstRecommendation = recommendations[0];
-  if (firstRecommendation) {
-    console.log('[Jobs] recommendation payload before write:', {
-      jobId: firstRecommendation.jobId,
-      source: firstRecommendation.source,
-      sourceJobId: firstRecommendation.sourceJobId,
-      companyId: firstRecommendation.companyId,
-      companyName: firstRecommendation.companyName,
-      title: firstRecommendation.title,
-      location: firstRecommendation.location,
-      workMode: firstRecommendation.workMode,
-      employmentType: firstRecommendation.employmentType,
-      description: firstRecommendation.description,
-      applicationUrl: firstRecommendation.applicationUrl,
-      requiredSkills: firstRecommendation.requiredSkills,
-      searchText: firstRecommendation.searchText,
-      fetchedAt: firstRecommendation.fetchedAt,
-      isActive: firstRecommendation.isActive,
-      matchScore: firstRecommendation.matchScore,
-      matchedSkills: firstRecommendation.matchedSkills,
-      missingSkills: firstRecommendation.missingSkills,
-      matchReasons: firstRecommendation.matchReasons,
-    });
-  }
-
-  existingSnapshot.docs
-    .filter((document) => !nextIds.has(document.id))
-    .forEach((document) => batch.delete(document.ref));
-
-  recommendations.forEach((recommendation) => {
-    batch.set(firestore.doc(`users/${uid}/jobRecommendations/${recommendation.jobId}`), {
-      jobId: recommendation.jobId,
-      source: recommendation.source,
-      sourceJobId: recommendation.sourceJobId,
-      companyId: recommendation.companyId,
-      companyName: recommendation.companyName,
-      title: recommendation.title,
-      location: recommendation.location,
-      ...(recommendation.country ? { country: recommendation.country } : {}),
-      ...(recommendation.countryCode ? { countryCode: recommendation.countryCode } : {}),
-      ...(recommendation.secondaryLocations ? { secondaryLocations: recommendation.secondaryLocations } : {}),
-      workMode: recommendation.workMode,
-      ...(recommendation.remoteEligibility ? { remoteEligibility: recommendation.remoteEligibility } : {}),
-      employmentType: recommendation.employmentType,
-      ...(recommendation.seniority ? { seniority: recommendation.seniority } : {}),
-      ...(recommendation.requiredExperience ? { requiredExperience: recommendation.requiredExperience } : {}),
-      description: recommendation.description,
-      applicationUrl: recommendation.applicationUrl,
-      requiredSkills: recommendation.requiredSkills,
-      ...(recommendation.preferredSkills ? { preferredSkills: recommendation.preferredSkills } : {}),
-      ...(recommendation.qualifications ? { qualifications: recommendation.qualifications } : {}),
-      ...(recommendation.compensation ? { compensation: recommendation.compensation } : {}),
-      ...(recommendation.currency ? { currency: recommendation.currency } : {}),
-      searchText: recommendation.searchText,
-      fetchedAt: recommendation.fetchedAt,
-      isActive: recommendation.isActive,
-      ...(recommendation.publishedAt ? { publishedAt: recommendation.publishedAt } : {}),
-      ...(recommendation.updatedAt ? { sourceUpdatedAt: recommendation.updatedAt } : {}),
-      matchScore: recommendation.matchScore,
-      matchedSkills: recommendation.matchedSkills,
-      missingSkills: recommendation.missingSkills,
-      matchReasons: recommendation.matchReasons,
-      createdAt: FieldValue.serverTimestamp(),
-      updatedAt: FieldValue.serverTimestamp(),
-      generatedAt: FieldValue.serverTimestamp(),
-    });
-  });
-
-  if (!existingSnapshot.empty || recommendations.length) {
-    console.log('[Match] recommendation write started:', {
-      uid,
-      path: recommendationCollectionPath,
-      writeCount: recommendations.length,
-      deleteCount: existingSnapshot.docs.filter((document) => !nextIds.has(document.id)).length,
-    });
-    await batch.commit();
-    console.log('[Match] recommendations written:', {
-      uid,
-      path: recommendationCollectionPath,
-      count: recommendations.length,
-    });
-  } else {
-    console.log('[Match] recommendations written: 0', {
-      uid,
-      path: recommendationCollectionPath,
-      reason: 'No recommendations generated and no stale documents to delete',
-    });
-  }
-
-  console.log('[Match] pipeline counts:', {
-    totalGlobalJobs: jobs.length,
-    locationEligible: diagnostics.locationEligible,
-    workModeEligible: diagnostics.workModeEligible,
-    domainRelevant: diagnostics.domainRelevant,
-    roleRelevant: diagnostics.roleRelevant,
-    experienceCompatible: diagnostics.experienceCompatible,
-    skillRelevant: diagnostics.skillRelevant,
-    finalRecommendations: recommendations.length,
-    recommendationDocumentsWritten: recommendations.length,
-    recommendationDocumentsRemoved: existingSnapshot.docs.length - nextIds.size,
-  });
-  console.log(`[Match] candidate location: ${preferences.location ?? ''}`);
-  console.log(`[Match] candidate country: ${preferences.country ?? ''}`);
-  console.log(`[Match] candidate domain: ${preferences.domain ?? ''}`);
-  console.log(`[Match] candidate role: ${preferences.targetRole ?? ''}`);
-  console.log(`[Match] candidate work mode: ${preferences.workMode ?? ''}`);
-  console.log(`[Match] candidate employment type: ${preferences.employmentType ?? ''}`);
-  console.log(`[Match] candidate skills count: ${list(profile.skills).length}`);
-  console.log(`[Match] candidate experience: ${preferences.experienceLevel ?? ''}`);
-  console.log(`[Match] global jobs: ${jobs.length}`);
-  console.log(`[Match] location eligible: ${diagnostics.locationEligible}`);
-  console.log(`[Match] work-mode eligible: ${diagnostics.workModeEligible}`);
-  console.log(`[Match] domain relevant: ${diagnostics.domainRelevant}`);
-  console.log(`[Match] role relevant: ${diagnostics.roleRelevant}`);
-  console.log(`[Match] experience compatible: ${diagnostics.experienceCompatible}`);
-  console.log(`[Match] skill relevant: ${diagnostics.skillRelevant}`);
-  console.log(`[Match] recommendations generated: ${recommendations.length}`);
-  return recommendations.length;
-}
-
-export async function generateUserRecommendations(uid: string, candidate: CandidateData) {
-  const previous = activeGenerations.get(uid) ?? Promise.resolve(0);
-  let current: Promise<number>;
-  current = previous
-    .catch(() => 0)
-    .then(() => generateUserRecommendationsUnlocked(uid, candidate))
-    .finally(() => {
-      if (activeGenerations.get(uid) === current) activeGenerations.delete(uid);
-    });
-  activeGenerations.set(uid, current);
-  await current;
+  return {
+    recommendations,
+    diagnostics,
+    sourceEligible,
+    sourceRelevant,
+    companyCounts,
+    scoredRecommendationCount: scoredRecommendations.length,
+  };
 }

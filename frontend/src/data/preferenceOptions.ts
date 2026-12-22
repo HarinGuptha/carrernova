@@ -81,6 +81,13 @@ export const experienceOptions: PreferenceOption[] = [
   { label: '10+ years', keywords: ['lead', 'principal'] },
 ];
 
+export const employmentTypeOptions: PreferenceOption[] = [
+  { label: 'Full-time' },
+  { label: 'Part-time' },
+  { label: 'Contract' },
+  { label: 'Internship' },
+];
+
 export const countryCodes = [
   'AF','AX','AL','DZ','AS','AD','AO','AI','AQ','AG','AR','AM','AW','AU','AT','AZ','BS','BH','BD','BB','BY','BE','BZ','BJ',
   'BM','BT','BO','BQ','BA','BW','BV','BR','IO','BN','BG','BF','BI','CV','KH','CM','CA','KY','CF','TD','CL','CN','CX','CC',

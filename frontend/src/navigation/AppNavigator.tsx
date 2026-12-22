@@ -1,17 +1,11 @@
 import { StatusBar } from 'expo-status-bar';
-import { ActivityIndicator, Alert, StyleSheet, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Linking, Platform, StyleSheet, Text, View } from 'react-native';
 import { useEffect, useState } from 'react';
-import type { User } from 'firebase/auth';
+import type { User } from '@supabase/supabase-js';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { BottomTabBar } from '../components/BottomTabBar';
-import { isFirebaseConfigured } from '../config/firebase';
-import {
-  getGithubRedirectResult,
-  getAuthErrorMessage,
-  hasPendingGithubCredential,
-  linkPendingGithubCredential,
-  subscribeToAuthState,
-} from '../services/auth';
+import { isSupabaseConfigured } from '../config/supabase';
+import { completeAuthCallback, requiresEmailVerification, subscribeToAuthState } from '../services/supabaseAuth';
 import { DiscoverScreen } from '../screens/DiscoverScreen';
 import { HomeScreen } from '../screens/HomeScreen';
 import { LoginScreen } from '../screens/LoginScreen';
@@ -19,75 +13,85 @@ import { ProfileScreen } from '../screens/ProfileScreen';
 import { RoadmapScreen } from '../screens/RoadmapScreen';
 import { SignupScreen } from '../screens/SignupScreen';
 import { VerifyEmailScreen } from '../screens/VerifyEmailScreen';
-import { getUserProfile, saveUserProfile } from '../services/profile';
+import { getUserProfile } from '../services/supabaseProfile';
+import { requestPersonalizedRecommendationRefresh } from '../services/supabaseJobs';
 import { AppTab } from '../types';
 import type { CandidateProfile } from '../types/profile';
 import { colors } from '../theme';
 
-function requiresEmailVerification(user: User) {
-  return user.providerData.some(({ providerId }) => providerId === 'password') && !user.emailVerified;
-}
-
 export default function AppNavigator() {
   const [activeTab, setActiveTab] = useState<AppTab>('Home');
   const [user, setUser] = useState<User | null>(null);
-  const [isAuthLoading, setIsAuthLoading] = useState(isFirebaseConfigured);
+  const [isAuthLoading, setIsAuthLoading] = useState(isSupabaseConfigured);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [pendingVerificationEmail, setPendingVerificationEmail] = useState<string | null>(null);
   const [profile, setProfile] = useState<CandidateProfile | null>(null);
   const [isProfileLoading, setIsProfileLoading] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
+  const [authError] = useState<string | null>(
+    isSupabaseConfigured
+      ? null
+      : 'Add EXPO_PUBLIC_SUPABASE_URL and EXPO_PUBLIC_SUPABASE_PUBLISHABLE_KEY to frontend/.env.',
+  );
 
   useEffect(() => {
-    if (!isFirebaseConfigured) {
+    if (!isSupabaseConfigured) {
       return;
     }
 
-    const unsubscribe = subscribeToAuthState((nextUser) => {
-      if (__DEV__) console.log('Firebase auth user:', nextUser?.uid ?? null);
+    let active = true;
+    let currentUserId: string | null | undefined;
+    let currentProfileReady: boolean | undefined;
+    const unsubscribe = subscribeToAuthState((_event, session) => {
+      const nextUser = session?.user ?? null;
+      const nextUserId = nextUser?.id ?? null;
+      const profileReady = Boolean(nextUser && !requiresEmailVerification(nextUser));
+      const identityChanged = currentUserId !== nextUserId;
+      if (identityChanged) {
+        currentUserId = nextUserId;
+        setActiveTab('Home');
+        setProfile(null);
+        setProfileError(null);
+      }
+      if (currentProfileReady !== profileReady) {
+        currentProfileReady = profileReady;
+        setIsProfileLoading(profileReady);
+      }
       setUser(nextUser);
-      setActiveTab('Home');
-      setProfile(null);
-      setProfileError(null);
-      setIsProfileLoading(Boolean(nextUser));
       setIsAuthLoading(false);
-
-      if (nextUser && hasPendingGithubCredential()) {
-        void linkPendingGithubCredential()
-          .then((linkedUser) => {
-            if (linkedUser) {
-              Alert.alert('GitHub connected', 'Your GitHub account is now linked to your CareerNova account.');
-            }
-          })
-          .catch((error: unknown) => {
-            const code = error instanceof Error && 'code' in error && typeof error.code === 'string'
-              ? error.code
-              : 'auth/unknown';
-            Alert.alert('GitHub account not linked', getAuthErrorMessage(code, 'GitHub'));
-          });
+      if (nextUser) {
+        setPendingVerificationEmail(null);
       }
     });
 
-    let isMounted = true;
-    void getGithubRedirectResult()
-      .then((result) => {
-        if (isMounted && result?.user) {
-          setUser(result.user);
-          setIsAuthLoading(false);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!isMounted) {
-          return;
-        }
+    const handleAuthUrl = (url: string | null) => {
+      if (!url) return;
+      void completeAuthCallback(url)
+        .then((handled) => {
+          if (active && handled) setPendingVerificationEmail(null);
+        })
+        .catch((error: unknown) => {
+          if (active) {
+            Alert.alert('Sign-in could not be completed', error instanceof Error ? error.message : 'Please try again.');
+          }
+        });
+    };
 
-        const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'auth/unknown';
-        Alert.alert('GitHub sign-in failed', getAuthErrorMessage(code, 'GitHub'));
-        setIsAuthLoading(false);
+    const linkSubscription = Platform.OS === 'web'
+      ? null
+      : Linking.addEventListener('url', ({ url }) => handleAuthUrl(url));
+    if (Platform.OS !== 'web') {
+      void Linking.getInitialURL().then((url) => handleAuthUrl(url ?? null)).catch((error: unknown) => {
+        if (active) {
+          Alert.alert('Sign-in could not be completed', error instanceof Error ? error.message : 'Please try again.');
+        }
       });
+    }
 
     return () => {
-      isMounted = false;
+      active = false;
       unsubscribe();
+      linkSubscription?.remove();
     };
   }, []);
 
@@ -98,9 +102,11 @@ export default function AppNavigator() {
 
     let isMounted = true;
 
-    saveUserProfile(user)
-      .then(() => getUserProfile(user.uid))
+    getUserProfile(user)
       .then((savedProfile) => {
+        if (!savedProfile) {
+          throw new Error('The Supabase profile was not created for this account.');
+        }
         if (isMounted) setProfile(savedProfile);
       })
       .catch((error: Error) => {
@@ -114,6 +120,19 @@ export default function AppNavigator() {
     return () => { isMounted = false; };
   }, [user]);
 
+  if (authError) {
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.safeArea}>
+          <StatusBar style="dark" />
+          <View style={styles.loading}>
+            <Text style={styles.loadingText}>{authError}</Text>
+          </View>
+        </SafeAreaView>
+      </SafeAreaProvider>
+    );
+  }
+
   if (isAuthLoading) {
     return (
       <View style={styles.loading}>
@@ -124,14 +143,36 @@ export default function AppNavigator() {
   }
 
   if (!user) {
+    if (pendingVerificationEmail) {
+      return (
+        <SafeAreaProvider>
+          <SafeAreaView style={styles.safeArea}>
+            <StatusBar style="dark" />
+            <VerifyEmailScreen
+              email={pendingVerificationEmail}
+              user={null}
+              onVerified={setUser}
+              onReturnToLogin={() => setPendingVerificationEmail(null)}
+            />
+          </SafeAreaView>
+        </SafeAreaProvider>
+      );
+    }
+
     return (
       <SafeAreaProvider>
         <SafeAreaView style={styles.safeArea}>
           <StatusBar style="dark" />
           {authMode === 'login' ? (
-            <LoginScreen onSwitchToSignup={() => setAuthMode('signup')} />
+            <LoginScreen
+              onSwitchToSignup={() => setAuthMode('signup')}
+              onVerificationPending={setPendingVerificationEmail}
+            />
           ) : (
-            <SignupScreen onSwitchToLogin={() => setAuthMode('login')} />
+            <SignupScreen
+              onSwitchToLogin={() => setAuthMode('login')}
+              onVerificationPending={setPendingVerificationEmail}
+            />
           )}
         </SafeAreaView>
       </SafeAreaProvider>
@@ -143,7 +184,12 @@ export default function AppNavigator() {
       <SafeAreaProvider>
         <SafeAreaView style={styles.safeArea}>
           <StatusBar style="dark" />
-          <VerifyEmailScreen user={user} onVerified={setUser} />
+          <VerifyEmailScreen
+            email={user.email ?? ''}
+            user={user}
+            onVerified={setUser}
+            onReturnToLogin={() => setPendingVerificationEmail(null)}
+          />
         </SafeAreaView>
       </SafeAreaProvider>
     );
@@ -153,18 +199,27 @@ export default function AppNavigator() {
     <SafeAreaProvider>
       <SafeAreaView style={styles.safeArea}>
         <StatusBar style="dark" />
-        {activeTab === 'Home' ? <HomeScreen onNavigate={setActiveTab} displayName={profile?.displayName ?? user.displayName ?? user.email?.split('@')[0]} /> : null}
-        {activeTab === 'Discover' ? <DiscoverScreen uid={user.uid} onProfilePress={() => setActiveTab('Profile')} /> : null}
+        {activeTab === 'Home' ? <HomeScreen onNavigate={setActiveTab} displayName={profile?.displayName ?? user.email?.split('@')[0]} /> : null}
+        {activeTab === 'Discover' ? (
+          <DiscoverScreen
+            userId={user.id}
+            preferences={profile?.preferences}
+            preferencesLoading={isProfileLoading}
+            onProfilePress={() => setActiveTab('Profile')}
+          />
+        ) : null}
         {activeTab === 'Roadmap' ? <RoadmapScreen /> : null}
         {activeTab === 'Profile' ? (
           <ProfileScreen
-            key={user.uid}
+            key={user.id}
+            user={user}
             profile={profile}
             isLoading={isProfileLoading}
             error={profileError}
             onProfileUpdated={(displayName) => setProfile((current) => current ? { ...current, displayName } : current)}
+            onReviewedProfileUpdated={(reviewedProfile) => setProfile((current) => current ? { ...current, reviewedProfile } : current)}
             onPreferencesUpdated={(preferences) => setProfile((current) => current ? { ...current, preferences } : current)}
-            onRecommendationsRefreshed={() => setActiveTab('Discover')}
+            onRefreshRecommendations={requestPersonalizedRecommendationRefresh}
             onClose={() => setActiveTab('Home')}
           />
         ) : null}

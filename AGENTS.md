@@ -23,11 +23,10 @@ npx expo install --fix      # fix incompatible package versions
 
 Run lint and typecheck before declaring any task done.
 
-## Navigation & Routing
+## Navigation
 
-- Use **Expo Router** for all navigation. Routes live in `src/app/` — every file there is a screen, `_layout.tsx` files define navigators. Keep non-route code (components, hooks, utils) outside `src/app/`.
-- Import `Link`, `router`, and `useLocalSearchParams` from `expo-router`.
-- Docs: https://docs.expo.dev/router/introduction.md
+- The current app uses the custom conditional navigator in `frontend/src/navigation/AppNavigator.tsx` and screen modules in `frontend/src/screens/`.
+- Do not migrate routing or restructure screens as part of routine maintenance; preserve the existing navigation and user flows.
 
 ## Building with EAS
 
