@@ -12,4 +12,4 @@ export type RoadmapItem = {
   progress: number;
 };
 
-export type AppTab = 'Home' | 'Discover' | 'Roadmap' | 'Profile';
+export type AppTab = 'Home' | 'Discover' | 'Practice' | 'Career Hub' | 'Roadmap' | 'Profile';
