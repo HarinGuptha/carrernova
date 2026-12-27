@@ -1,111 +1,352 @@
-import { useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import {
+  ActivityIndicator,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import {
+  askLearningAssistant,
+  getAssistantResponse,
+  getLearningPlan,
+  getLearningPlanStatus,
+  requestLearningPlanGeneration,
+} from '../services/supabaseLearning';
+import type { LearningAssistantResponse, PersonalizedLearningPlan } from '../types/learning';
 import { colors, radii, shadows } from '../theme';
 
-const tasks = [
-  { id: 'portfolio', week: 'WEEK 01', title: 'Polish your portfolio', detail: 'Tell one clear story through your strongest project.', duration: '45 min', done: true, color: '#E1F2EC' },
-  { id: 'case-study', week: 'WEEK 01', title: 'Publish one case study', detail: 'Turn your process into proof that hiring teams can scan.', duration: '2 hrs', done: false, color: '#E9E7FB' },
-  { id: 'analytics', week: 'WEEK 02', title: 'Learn product analytics', detail: 'Build confidence with the metrics behind great decisions.', duration: '3 hrs', done: false, color: '#FCE8D7' },
-  { id: 'mock-interview', week: 'WEEK 03', title: 'Practice your story', detail: 'Prepare a crisp answer for your next conversation.', duration: '30 min', done: false, color: '#F0F0FF' },
-];
+type RoadmapScreenProps = {
+  userId: string;
+};
 
-export function RoadmapScreen() {
-  const [completedTasks, setCompletedTasks] = useState(tasks.filter((task) => task.done).map((task) => task.id));
-  const [activeView, setActiveView] = useState('In progress');
+export function RoadmapScreen({ userId }: RoadmapScreenProps) {
+  const [plan, setPlan] = useState<PersonalizedLearningPlan | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [question, setQuestion] = useState('');
+  const [assistant, setAssistant] = useState<LearningAssistantResponse | null>(null);
+  const [assistantLoading, setAssistantLoading] = useState(false);
+  const [expandedPhase, setExpandedPhase] = useState(0);
 
-  const toggleTask = (id: string) => {
-    setCompletedTasks((current) => current.includes(id) ? current.filter((taskId) => taskId !== id) : [...current, id]);
+  useEffect(() => {
+    let active = true;
+    getLearningPlan(userId)
+      .then((savedPlan) => {
+        if (active) setPlan(savedPlan);
+      })
+      .catch((loadError: Error) => {
+        if (active) setError(loadError.message);
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => { active = false; };
+  }, [userId]);
+
+  useEffect(() => {
+    if (!generating) return;
+    let active = true;
+    let attempts = 0;
+    const timer = setInterval(() => {
+      attempts += 1;
+      Promise.all([getLearningPlan(userId), getLearningPlanStatus(userId)])
+        .then(([nextPlan, status]) => {
+          if (!active) return;
+          if (nextPlan) {
+            setPlan(nextPlan);
+            setGenerating(false);
+          } else if (status === 'failed' || attempts >= 30) {
+            setGenerating(false);
+            setError(status === 'failed' ? 'Learning plan generation failed. Please retry.' : 'Plan generation is taking longer than expected.');
+          }
+        })
+        .catch((statusError: Error) => {
+          if (active) {
+            setGenerating(false);
+            setError(statusError.message);
+          }
+        });
+    }, 2000);
+    return () => { active = false; clearInterval(timer); };
+  }, [generating, userId]);
+
+  const generate = async () => {
+    setError(null);
+    setGenerating(true);
+    try {
+      await requestLearningPlanGeneration();
+    } catch (generationError) {
+      setGenerating(false);
+      setError(generationError instanceof Error ? generationError.message : 'Unable to generate your roadmap.');
+    }
   };
 
-  const progress = completedTasks.length / tasks.length;
-  const visibleTasks = activeView === 'Completed' ? tasks.filter((task) => completedTasks.includes(task.id)) : tasks.filter((task) => !completedTasks.includes(task.id));
+  const submitQuestion = async () => {
+    if (!question.trim()) return;
+    setAssistantLoading(true);
+    setError(null);
+    try {
+      const jobId = await askLearningAssistant(question.trim());
+      let attempts = 0;
+      const poll = setInterval(() => {
+        attempts += 1;
+        void getAssistantResponse(jobId)
+          .then((result) => {
+            if (result.response) {
+              clearInterval(poll);
+              setAssistant(result.response);
+              setAssistantLoading(false);
+            } else if (result.status === 'failed' || attempts >= 30) {
+              clearInterval(poll);
+              setAssistantLoading(false);
+              setError(result.status === 'failed' ? 'The learning assistant could not answer that question.' : 'The assistant is taking longer than expected.');
+            }
+          })
+          .catch((assistantError: Error) => {
+            clearInterval(poll);
+            setAssistantLoading(false);
+            setError(assistantError.message);
+          });
+      }, 2000);
+    } catch (assistantError) {
+      setAssistantLoading(false);
+      setError(assistantError instanceof Error ? assistantError.message : 'Unable to ask the learning assistant.');
+    }
+  };
 
+  if (loading) {
+    return (
+      <View style={styles.center}>
+        <ActivityIndicator color={colors.primary} />
+        <Text style={styles.centerText}>Loading your learning plan...</Text>
+      </View>
+    );
+  }
+
+  if (!plan) {
+    return (
+      <ScrollView contentContainerStyle={styles.emptyContainer}>
+        <View style={styles.emptyCard}>
+          <Text style={styles.emptyEyebrow}>PERSONALIZED LEARNING</Text>
+          <Text style={styles.emptyTitle}>Turn your resume and target roles into a practical roadmap.</Text>
+          <Text style={styles.emptyBody}>CareerNova compares your reviewed profile with M7 job requirements, estimates evidence-aware gaps, and creates a phased plan.</Text>
+          {error ? <Text style={styles.errorText}>{error}</Text> : null}
+          <Pressable style={styles.primaryButton} disabled={generating} onPress={() => void generate()}>
+            {generating ? <ActivityIndicator color={colors.inkOnPrimary} /> : <Text style={styles.primaryButtonText}>Build my learning roadmap</Text>}
+          </Pressable>
+        </View>
+      </ScrollView>
+    );
+  }
+
+  const gap = plan.gapAnalysis;
   return (
     <ScrollView contentContainerStyle={styles.container} showsVerticalScrollIndicator={false}>
       <View style={styles.header}>
-        <View><Text style={styles.eyebrow}>YOUR CAREER PLAN</Text><Text style={styles.title}>Roadmap</Text></View>
-        <View style={styles.streak}><Text style={styles.streakNumber}>04</Text><Text style={styles.streakLabel}>day streak</Text></View>
+        <View style={styles.headerCopy}>
+          <Text style={styles.eyebrow}>YOUR JOB-READY PLAN</Text>
+          <Text style={styles.title}>Learning Roadmap</Text>
+          <Text style={styles.subtitle}>{plan.targetRole}</Text>
+        </View>
+        <Pressable style={styles.refreshButton} onPress={() => void generate()} disabled={generating}>
+          <Text style={styles.refreshText}>{generating ? 'Updating...' : 'Refresh'}</Text>
+        </Pressable>
       </View>
 
-      <View style={styles.progressCard}>
-        <View style={styles.progressCopy}><Text style={styles.cardKicker}>DESIGN TO PRODUCT</Text><Text style={styles.cardTitle}>Build your next chapter.</Text><Text style={styles.cardBody}>A focused 4-week plan shaped around your target roles.</Text></View>
-        <View style={styles.progressCircle}><Text style={styles.progressNumber}>{Math.round(progress * 100)}%</Text><Text style={styles.progressLabel}>complete</Text></View>
+      <View style={styles.readinessCard}>
+        <View style={styles.readinessCopy}>
+          <Text style={styles.cardKicker}>TARGET-ROLE COMPATIBILITY</Text>
+          <Text style={styles.readinessTitle}>{gap.readiness}% estimated readiness</Text>
+          <Text style={styles.readinessBody}>Estimated from resume evidence and M7 requirements, not a hiring probability.</Text>
+        </View>
+        <View style={styles.readinessRing}><Text style={styles.readinessNumber}>{gap.readiness}</Text></View>
       </View>
 
-      <View style={styles.statsRow}><View style={styles.stat}><Text style={styles.statNumber}>{completedTasks.length}</Text><Text style={styles.statLabel}>completed</Text></View><View style={styles.statDivider} /><View style={styles.stat}><Text style={styles.statNumber}>{tasks.length - completedTasks.length}</Text><Text style={styles.statLabel}>to go</Text></View><View style={styles.statDivider} /><View style={styles.stat}><Text style={styles.statNumber}>4w</Text><Text style={styles.statLabel}>estimated</Text></View></View>
-
-      <View style={styles.sectionHeader}><Text style={styles.sectionTitle}>Your learning path</Text><Text style={styles.sectionMeta}>Updated today</Text></View>
-      <View style={styles.viewToggle}>
-        {['In progress', 'Completed'].map((view) => <Pressable key={view} onPress={() => setActiveView(view)} style={[styles.toggle, activeView === view && styles.activeToggle]}><Text style={[styles.toggleText, activeView === view && styles.activeToggleText]}>{view}</Text></Pressable>)}
+      <View style={styles.gapRow}>
+        {[
+          ['Acquired', gap.acquired, colors.success],
+          ['Partial', gap.partial, colors.warning],
+          ['Missing', gap.missing, colors.error],
+        ].map(([label, count, color]) => (
+          <View key={String(label)} style={styles.gapCard}>
+            <View style={[styles.gapDot, { backgroundColor: String(color) }]} />
+            <Text style={styles.gapCount}>{String(count)}</Text>
+            <Text style={styles.gapLabel}>{String(label)}</Text>
+          </View>
+        ))}
       </View>
 
-      {visibleTasks.length > 0 ? visibleTasks.map((task, index) => {
-        const isCompleted = completedTasks.includes(task.id);
-        return (
-          <Pressable key={task.id} onPress={() => toggleTask(task.id)} style={styles.taskCard}>
-            <View style={styles.taskRail}><View style={[styles.taskIcon, { backgroundColor: task.color }]}><Text style={styles.taskIconText}>{isCompleted ? '✓' : `${index + 1}`}</Text></View>{index < visibleTasks.length - 1 ? <View style={styles.railLine} /> : null}</View>
-            <View style={styles.taskCopy}><Text style={styles.taskWeek}>{task.week}</Text><Text style={[styles.taskTitle, isCompleted && styles.completedTitle]}>{task.title}</Text><Text style={styles.taskDetail}>{task.detail}</Text><View style={styles.taskFooter}><Text style={styles.duration}>◷ {task.duration}</Text>{isCompleted ? <Text style={styles.completedText}>Completed</Text> : <Text style={styles.startText}>Start task →</Text>}</View></View>
+      <Text style={styles.sectionTitle}>Skill priorities</Text>
+      {gap.skills.slice(0, 6).map((skill) => (
+        <View key={skill.name} style={styles.skillCard}>
+          <View style={styles.skillTop}>
+            <View>
+              <Text style={styles.skillName}>{skill.name}</Text>
+              <Text style={styles.skillCategory}>{skill.category}</Text>
+            </View>
+            <View style={[styles.statusPill, skill.proficiency === 'acquired' ? styles.acquired : skill.proficiency === 'partial' ? styles.partial : styles.missing]}>
+              <Text style={styles.statusText}>{skill.proficiency === 'acquired' ? 'Acquired' : skill.proficiency === 'partial' ? 'Partial' : 'Missing'}</Text>
+            </View>
+          </View>
+          {skill.evidence.length ? <Text style={styles.evidenceText}>{skill.evidence[0]}</Text> : <Text style={styles.evidenceText}>No convincing resume evidence found.</Text>}
+        </View>
+      ))}
+
+      <View style={styles.sectionHeader}>
+        <Text style={styles.sectionTitle}>Personalized roadmap</Text>
+        <Text style={styles.sectionMeta}>{plan.dailyHours} hrs/day · {plan.pace}</Text>
+      </View>
+      {plan.phases.map((phase, index) => (
+        <View key={phase.name} style={styles.phaseCard}>
+          <Pressable style={styles.phaseHeader} onPress={() => setExpandedPhase(expandedPhase === index ? -1 : index)}>
+            <View>
+              <Text style={styles.phaseName}>{phase.name}</Text>
+              <Text style={styles.phaseMeta}>{phase.durationWeeks} weeks · {phase.modules.length} modules</Text>
+            </View>
+            <Text style={styles.phaseChevron}>{expandedPhase === index ? '−' : '+'}</Text>
           </Pressable>
-        );
-      }) : <View style={styles.emptyCard}><Text style={styles.emptyIcon}>✦</Text><Text style={styles.emptyTitle}>A clear runway</Text><Text style={styles.emptyBody}>You completed every task in this view. Nice work.</Text></View>}
+          {expandedPhase === index ? phase.modules.map((module) => (
+            <View key={module.skill} style={styles.moduleCard}>
+              <Text style={styles.moduleSkill}>{module.skill}</Text>
+              <Text style={styles.moduleReason}>{module.reason}</Text>
+              <Text style={styles.moduleLabel}>Objectives</Text>
+              {module.objectives.map((objective) => <Text key={objective} style={styles.bullet}>• {objective}</Text>)}
+              <Text style={styles.moduleMeta}>{module.durationHours} hrs · Target: {module.targetProficiency}</Text>
+              <Text style={styles.moduleLabel}>Free learning resources</Text>
+              {module.resources.map((resource) => (
+                <Pressable key={resource.url} style={styles.resourceRow} onPress={() => void Linking.openURL(resource.url)}>
+                  <View style={styles.resourceCopy}>
+                    <Text style={styles.resourceTitle}>{resource.title}</Text>
+                    <Text style={styles.resourceMeta}>{resource.platform} · {resource.type} · ~{resource.estimatedMinutes} min</Text>
+                  </View>
+                  <Text style={styles.resourceArrow}>→</Text>
+                </Pressable>
+              ))}
+              <Text style={styles.projectText}><Text style={styles.moduleLabel}>Mini project: </Text>{module.miniProject}</Text>
+              <Text style={styles.assessmentText}><Text style={styles.moduleLabel}>Assessment: </Text>{module.assessment}</Text>
+            </View>
+          )) : null}
+        </View>
+      ))}
 
-      <View style={styles.coachCard}><View style={styles.coachIcon}><Text style={styles.coachIconText}>✦</Text></View><View style={styles.coachCopy}><Text style={styles.coachKicker}>CAREERNOVA COACH</Text><Text style={styles.coachTitle}>Consistency beats intensity.</Text><Text style={styles.coachBody}>One focused task today keeps your momentum alive.</Text></View></View>
+      <View style={styles.assistantCard}>
+        <Text style={styles.assistantTitle}>AI Learning Assistant</Text>
+        <Text style={styles.assistantBody}>Ask for resources, explanations, practice problems, or a plan for the time you have today.</Text>
+        <View style={styles.modeRow}>
+          {(['READ', 'WATCH', 'LISTEN', 'PRACTISE'] as const).map((mode) => (
+            <Text key={mode} style={styles.modeChip}>{mode}</Text>
+          ))}
+        </View>
+        <TextInput
+          value={question}
+          onChangeText={setQuestion}
+          placeholder="What should I study for two hours today?"
+          placeholderTextColor={colors.subtle}
+          style={styles.assistantInput}
+          multiline
+        />
+        <Pressable style={styles.askButton} disabled={assistantLoading} onPress={() => void submitQuestion()}>
+          {assistantLoading ? <ActivityIndicator color={colors.inkOnPrimary} /> : <Text style={styles.askButtonText}>Ask assistant</Text>}
+        </Pressable>
+        {assistant ? (
+          <View style={styles.answerCard}>
+            <Text style={styles.answerMode}>{assistant.mode} response</Text>
+            <Text style={styles.answerText}>{assistant.answer}</Text>
+            <Text style={styles.nextStep}>{assistant.suggestedNextStep}</Text>
+            {assistant.resources.map((resource) => (
+              <Pressable key={resource.url} style={styles.answerResource} onPress={() => void Linking.openURL(resource.url)}>
+                <Text style={styles.answerResourceTitle}>{resource.title}</Text>
+                <Text style={styles.answerResourceMeta}>{resource.platform} · {resource.type}</Text>
+              </Pressable>
+            ))}
+          </View>
+        ) : null}
+      </View>
+      {error ? <Text style={styles.errorText}>{error}</Text> : null}
     </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: { backgroundColor: colors.background, paddingHorizontal: 20, paddingBottom: 112 },
-  header: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingBottom: 23, paddingTop: 16 },
-  eyebrow: { color: colors.primary, fontSize: 10, fontWeight: '800', letterSpacing: 1.5, marginBottom: 7 },
-  title: { color: colors.text, fontSize: 29, fontWeight: '800', letterSpacing: -0.8 },
-  streak: { alignItems: 'flex-end' },
-  streakNumber: { color: colors.accent, fontSize: 23, fontWeight: '800' },
-  streakLabel: { color: colors.muted, fontSize: 10, fontWeight: '700' },
-  progressCard: { backgroundColor: colors.primaryDark, borderRadius: radii.lg, flexDirection: 'row', justifyContent: 'space-between', minHeight: 180, overflow: 'hidden', padding: 19, ...shadows.card },
-  progressCopy: { flex: 1, paddingRight: 12 },
-  cardKicker: { color: '#C5C6FF', fontSize: 10, fontWeight: '800', letterSpacing: 1.4, marginBottom: 12 },
-  cardTitle: { color: colors.inkOnPrimary, fontSize: 24, fontWeight: '800', letterSpacing: -0.6, lineHeight: 29 },
-  cardBody: { color: '#D9DAFF', fontSize: 11, lineHeight: 17, marginTop: 10 },
-  progressCircle: { alignItems: 'center', borderColor: '#8586F2', borderRadius: 55, borderWidth: 7, height: 110, justifyContent: 'center', marginTop: 15, width: 110 },
-  progressNumber: { color: colors.inkOnPrimary, fontSize: 25, fontWeight: '800' },
-  progressLabel: { color: '#D1D2FF', fontSize: 9, fontWeight: '700' },
-  statsRow: { alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, flexDirection: 'row', justifyContent: 'space-around', marginBottom: 29, marginTop: 12, minHeight: 74, ...shadows.card },
-  stat: { alignItems: 'center', flex: 1 },
-  statNumber: { color: colors.text, fontSize: 18, fontWeight: '800', marginBottom: 3 },
-  statLabel: { color: colors.muted, fontSize: 10, fontWeight: '700' },
-  statDivider: { backgroundColor: colors.border, height: 30, width: 1 },
-  sectionHeader: { alignItems: 'baseline', flexDirection: 'row', justifyContent: 'space-between', marginBottom: 13 },
-  sectionTitle: { color: colors.text, fontSize: 18, fontWeight: '800' },
-  sectionMeta: { color: colors.muted, fontSize: 10, fontWeight: '700' },
-  viewToggle: { backgroundColor: '#EDEDF7', borderRadius: radii.sm, flexDirection: 'row', marginBottom: 14, padding: 3 },
-  toggle: { alignItems: 'center', borderRadius: 8, flex: 1, paddingVertical: 9 },
-  activeToggle: { backgroundColor: colors.surface },
-  toggleText: { color: colors.muted, fontSize: 11, fontWeight: '800' },
-  activeToggleText: { color: colors.primaryDark },
-  taskCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, flexDirection: 'row', marginBottom: 10, minHeight: 126, padding: 14, ...shadows.card },
-  taskRail: { alignItems: 'center', marginRight: 12, width: 33 },
-  taskIcon: { alignItems: 'center', borderRadius: 18, height: 35, justifyContent: 'center', width: 35 },
-  taskIconText: { color: colors.primaryDark, fontSize: 13, fontWeight: '900' },
-  railLine: { backgroundColor: '#DCDDF5', flex: 1, marginTop: 4, width: 1 },
-  taskCopy: { flex: 1 },
-  taskWeek: { color: colors.primary, fontSize: 9, fontWeight: '800', letterSpacing: 1.2, marginBottom: 5 },
-  taskTitle: { color: colors.text, fontSize: 14, fontWeight: '800', marginBottom: 5 },
-  completedTitle: { color: colors.muted, textDecorationLine: 'line-through' },
-  taskDetail: { color: colors.muted, fontSize: 11, lineHeight: 16 },
-  taskFooter: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', marginTop: 10 },
-  duration: { color: colors.muted, fontSize: 10 },
-  completedText: { color: colors.success, fontSize: 10, fontWeight: '800' },
-  startText: { color: colors.primary, fontSize: 10, fontWeight: '800' },
-  emptyCard: { alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, padding: 28 },
-  emptyIcon: { color: colors.accent, fontSize: 27, marginBottom: 9 },
-  emptyTitle: { color: colors.text, fontSize: 15, fontWeight: '800', marginBottom: 5 },
-  emptyBody: { color: colors.muted, fontSize: 11, textAlign: 'center' },
-  coachCard: { alignItems: 'center', backgroundColor: colors.softPrimary, borderRadius: radii.md, flexDirection: 'row', marginTop: 18, padding: 15 },
-  coachIcon: { alignItems: 'center', backgroundColor: colors.surface, borderRadius: 22, height: 43, justifyContent: 'center', marginRight: 12, width: 43 },
-  coachIconText: { color: colors.accent, fontSize: 19 },
-  coachCopy: { flex: 1 },
-  coachKicker: { color: colors.primary, fontSize: 9, fontWeight: '800', letterSpacing: 1.1, marginBottom: 4 },
-  coachTitle: { color: colors.primaryDark, fontSize: 13, fontWeight: '800', marginBottom: 3 },
-  coachBody: { color: colors.muted, fontSize: 10, lineHeight: 15 },
+  emptyContainer: { backgroundColor: colors.background, flexGrow: 1, justifyContent: 'center', padding: 20 },
+  center: { alignItems: 'center', flex: 1, justifyContent: 'center' },
+  centerText: { color: colors.muted, marginTop: 10 },
+  emptyCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.lg, borderWidth: 1, padding: 22, ...shadows.card },
+  emptyEyebrow: { color: colors.primary, fontSize: 10, fontWeight: '800', letterSpacing: 1.4, marginBottom: 10 },
+  emptyTitle: { color: colors.text, fontSize: 24, fontWeight: '800', lineHeight: 29 },
+  emptyBody: { color: colors.muted, fontSize: 12, lineHeight: 19, marginTop: 12, marginBottom: 18 },
+  primaryButton: { alignItems: 'center', backgroundColor: colors.primary, borderRadius: radii.sm, minHeight: 46, justifyContent: 'center' },
+  primaryButtonText: { color: colors.inkOnPrimary, fontSize: 13, fontWeight: '800' },
+  header: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', paddingBottom: 18, paddingTop: 16 },
+  headerCopy: { flex: 1 },
+  eyebrow: { color: colors.primary, fontSize: 10, fontWeight: '800', letterSpacing: 1.5, marginBottom: 6 },
+  title: { color: colors.text, fontSize: 27, fontWeight: '800', letterSpacing: -0.7 },
+  subtitle: { color: colors.muted, fontSize: 12, marginTop: 4 },
+  refreshButton: { borderColor: colors.border, borderRadius: radii.pill, borderWidth: 1, paddingHorizontal: 12, paddingVertical: 8 },
+  refreshText: { color: colors.primary, fontSize: 11, fontWeight: '800' },
+  readinessCard: { alignItems: 'center', backgroundColor: colors.primaryDark, borderRadius: radii.lg, flexDirection: 'row', padding: 18, ...shadows.card },
+  readinessCopy: { flex: 1, paddingRight: 10 },
+  cardKicker: { color: '#C5C6FF', fontSize: 9, fontWeight: '800', letterSpacing: 1.2 },
+  readinessTitle: { color: colors.inkOnPrimary, fontSize: 21, fontWeight: '800', marginTop: 8 },
+  readinessBody: { color: '#D9DAFF', fontSize: 10, lineHeight: 15, marginTop: 7 },
+  readinessRing: { alignItems: 'center', borderColor: '#8586F2', borderRadius: 42, borderWidth: 7, height: 84, justifyContent: 'center', width: 84 },
+  readinessNumber: { color: colors.inkOnPrimary, fontSize: 25, fontWeight: '800' },
+  gapRow: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  gapCard: { alignItems: 'center', backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, flex: 1, paddingVertical: 12 },
+  gapDot: { borderRadius: 4, height: 8, marginBottom: 5, width: 8 },
+  gapCount: { color: colors.text, fontSize: 17, fontWeight: '800' },
+  gapLabel: { color: colors.muted, fontSize: 9, marginTop: 2 },
+  sectionTitle: { color: colors.text, fontSize: 18, fontWeight: '800', marginBottom: 10, marginTop: 22 },
+  skillCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, marginBottom: 8, padding: 12 },
+  skillTop: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between' },
+  skillName: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  skillCategory: { color: colors.muted, fontSize: 9, marginTop: 2 },
+  statusPill: { borderRadius: radii.pill, paddingHorizontal: 8, paddingVertical: 5 },
+  acquired: { backgroundColor: colors.successSoft },
+  partial: { backgroundColor: colors.warningSoft },
+  missing: { backgroundColor: colors.errorSoft },
+  statusText: { color: colors.text, fontSize: 9, fontWeight: '800' },
+  evidenceText: { color: colors.muted, fontSize: 10, lineHeight: 15, marginTop: 8 },
+  sectionHeader: { alignItems: 'baseline', flexDirection: 'row', justifyContent: 'space-between' },
+  sectionMeta: { color: colors.muted, fontSize: 9 },
+  phaseCard: { backgroundColor: colors.surface, borderColor: colors.border, borderRadius: radii.md, borderWidth: 1, marginBottom: 9, overflow: 'hidden' },
+  phaseHeader: { alignItems: 'center', flexDirection: 'row', justifyContent: 'space-between', padding: 14 },
+  phaseName: { color: colors.text, fontSize: 14, fontWeight: '800' },
+  phaseMeta: { color: colors.muted, fontSize: 10, marginTop: 3 },
+  phaseChevron: { color: colors.primary, fontSize: 22, fontWeight: '800' },
+  moduleCard: { borderTopColor: colors.border, borderTopWidth: 1, padding: 14 },
+  moduleSkill: { color: colors.primaryDark, fontSize: 15, fontWeight: '800' },
+  moduleReason: { color: colors.muted, fontSize: 10, lineHeight: 15, marginBottom: 9, marginTop: 4 },
+  moduleLabel: { color: colors.text, fontSize: 10, fontWeight: '800' },
+  bullet: { color: colors.secondaryText, fontSize: 10, lineHeight: 16 },
+  moduleMeta: { color: colors.primary, fontSize: 10, fontWeight: '800', marginTop: 8 },
+  resourceRow: { alignItems: 'center', backgroundColor: colors.softPrimary, borderRadius: 9, flexDirection: 'row', justifyContent: 'space-between', marginTop: 7, padding: 10 },
+  resourceCopy: { flex: 1 },
+  resourceTitle: { color: colors.primaryDark, fontSize: 11, fontWeight: '800' },
+  resourceMeta: { color: colors.muted, fontSize: 9, marginTop: 3 },
+  resourceArrow: { color: colors.primary, fontSize: 16, fontWeight: '800' },
+  projectText: { color: colors.secondaryText, fontSize: 10, lineHeight: 16, marginTop: 9 },
+  assessmentText: { color: colors.secondaryText, fontSize: 10, lineHeight: 16, marginTop: 5 },
+  assistantCard: { backgroundColor: colors.primaryDark, borderRadius: radii.lg, marginTop: 16, padding: 16 },
+  assistantTitle: { color: colors.inkOnPrimary, fontSize: 18, fontWeight: '800' },
+  assistantBody: { color: '#D9DAFF', fontSize: 10, lineHeight: 16, marginTop: 5 },
+  modeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 },
+  modeChip: { backgroundColor: '#595BAF', borderRadius: radii.pill, color: colors.inkOnPrimary, fontSize: 8, fontWeight: '800', overflow: 'hidden', paddingHorizontal: 8, paddingVertical: 5 },
+  assistantInput: { backgroundColor: colors.surface, borderRadius: radii.sm, color: colors.text, fontSize: 12, marginTop: 10, minHeight: 70, padding: 12, textAlignVertical: 'top' },
+  askButton: { alignItems: 'center', backgroundColor: colors.accent, borderRadius: radii.sm, marginTop: 8, minHeight: 42, justifyContent: 'center' },
+  askButtonText: { color: colors.inkOnPrimary, fontSize: 12, fontWeight: '800' },
+  answerCard: { backgroundColor: colors.surface, borderRadius: radii.md, marginTop: 10, padding: 12 },
+  answerMode: { color: colors.primary, fontSize: 9, fontWeight: '800', marginBottom: 5 },
+  answerText: { color: colors.text, fontSize: 11, lineHeight: 17 },
+  nextStep: { color: colors.primaryDark, fontSize: 10, fontWeight: '800', lineHeight: 16, marginTop: 8 },
+  answerResource: { borderTopColor: colors.border, borderTopWidth: 1, marginTop: 8, paddingTop: 8 },
+  answerResourceTitle: { color: colors.text, fontSize: 11, fontWeight: '800' },
+  answerResourceMeta: { color: colors.muted, fontSize: 9, marginTop: 3 },
+  errorText: { color: colors.error, fontSize: 11, lineHeight: 16, marginBottom: 10, marginTop: 8 },
 });

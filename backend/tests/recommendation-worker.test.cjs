@@ -45,14 +45,19 @@ const recommendation = {
 function createWorker({
   claimed = claimedJob,
   loadedProfile = profile,
+  profileSnapshots = [loadedProfile],
   profileError = null,
   fetchResult = { jobs: [], failures: [], successfulSources: ['greenhouse'] },
   fetchError = null,
   recommendations = [recommendation],
   matchDiagnostics = {},
+  buildRecommendations,
 } = {}) {
   const calls = [];
   const profileFilters = [];
+  const fetchCriteria = [];
+  const candidates = [];
+  let profileLoadIndex = 0;
   let fetchCount = 0;
   const rpc = async (name, args) => {
     calls.push({ name, args });
@@ -70,7 +75,10 @@ function createWorker({
       profileFilters.push(value);
       return profileQuery;
     },
-    maybeSingle: async () => ({ data: loadedProfile, error: profileError }),
+    maybeSingle: async () => ({
+      data: profileSnapshots[Math.min(profileLoadIndex++, profileSnapshots.length - 1)],
+      error: profileError,
+    }),
   };
   const client = {
     rpc,
@@ -78,31 +86,36 @@ function createWorker({
   };
   const logs = [];
   const worker = new RecommendationProcessingWorker(client, {
-    fetchJobs: async () => {
+    fetchJobs: async (criteria) => {
+      fetchCriteria.push(criteria);
       fetchCount += 1;
       if (fetchError) throw fetchError;
       return fetchResult;
     },
-    buildRecommendations: () => ({
-      recommendations,
-      diagnostics: {
-        locationRejected: 0,
-        locationEligible: 0,
-        workModeRejected: 0,
-        workModeEligible: 0,
-        roleDomainRejected: 0,
-        experienceRejected: 0,
-        domainRelevant: 0,
-        roleRelevant: 0,
-        experienceCompatible: 0,
-        skillRelevant: 0,
-        ...matchDiagnostics,
-      },
-      sourceEligible: new Map(recommendations.map((item) => [item.source, recommendations.length])),
-      sourceRelevant: new Map(),
-      companyCounts: new Map(),
-      scoredRecommendationCount: recommendations.length,
-    }),
+    buildRecommendations: (candidate, jobs) => {
+      candidates.push(candidate);
+      if (buildRecommendations) return buildRecommendations(candidate, jobs);
+      return {
+        recommendations,
+        diagnostics: {
+          locationRejected: 0,
+          locationEligible: 0,
+          workModeRejected: 0,
+          workModeEligible: 0,
+          roleDomainRejected: 0,
+          experienceRejected: 0,
+          domainRelevant: 0,
+          roleRelevant: 0,
+          experienceCompatible: 0,
+          skillRelevant: 0,
+          ...matchDiagnostics,
+        },
+        sourceEligible: new Map(recommendations.map((item) => [item.source, recommendations.length])),
+        sourceRelevant: new Map(),
+        companyCounts: new Map(),
+        scoredRecommendationCount: recommendations.length,
+      };
+    },
     logger: {
       info: (...args) => logs.push(['info', ...args]),
       warn: (...args) => logs.push(['warn', ...args]),
@@ -110,14 +123,14 @@ function createWorker({
     },
   });
 
-  return { worker, calls, profileFilters, logs, getFetchCount: () => fetchCount };
+  return { worker, calls, profileFilters, fetchCriteria, candidates, logs, getFetchCount: () => fetchCount };
 }
 
 test('claims a job, loads its owner profile, and saves recommendations under the claimed job', async () => {
   const { worker, calls, profileFilters } = createWorker();
 
   assert.equal(await worker.processNext(), true);
-  assert.deepEqual(profileFilters, [userId]);
+  assert.deepEqual(profileFilters, [userId, userId]);
   const completion = calls.find((call) => call.name === 'complete_recommendation_generation_job');
   assert.deepEqual(completion.args, {
     p_job_id: jobId,
@@ -136,6 +149,43 @@ test('claims a job, loads its owner profile, and saves recommendations under the
     p_failed_sources: [],
   });
   assert.equal('p_user_id' in completion.args, false);
+});
+
+test('refetches with the latest profile when preferences change during provider fetching', async () => {
+  const japanProfile = {
+    ...profile,
+    preferences: {
+      ...profile.preferences,
+      location: 'Japan',
+      employmentType: 'Internship',
+      locationDetails: { city: 'Tokyo', country: 'Japan', countryCode: 'JP' },
+    },
+  };
+  const { worker, calls, fetchCriteria, candidates } = createWorker({
+    profileSnapshots: [profile, japanProfile, japanProfile],
+  });
+
+  assert.equal(await worker.processNext(), true);
+  assert.equal(fetchCriteria.length, 2);
+  assert.equal(fetchCriteria[0].countryCode, 'GB');
+  assert.equal(fetchCriteria[1].countryCode, 'JP');
+  assert.equal(fetchCriteria[1].employmentType, 'Internship');
+  assert.equal(candidates[1].preferences.location, 'Japan');
+  assert.equal(calls.some((call) => call.name === 'complete_recommendation_generation_job'), true);
+});
+
+test('refetches when employment type changes during provider fetching', async () => {
+  const updatedProfile = {
+    ...profile,
+    preferences: { ...profile.preferences, employmentType: 'Internship' },
+  };
+  const { worker, fetchCriteria } = createWorker({
+    profileSnapshots: [profile, updatedProfile, updatedProfile],
+  });
+
+  assert.equal(await worker.processNext(), true);
+  assert.equal(fetchCriteria.length, 2);
+  assert.equal(fetchCriteria[1].employmentType, 'Internship');
 });
 
 test('logs aggregate matching drop-off counts without candidate details', async () => {

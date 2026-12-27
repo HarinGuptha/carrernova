@@ -90,6 +90,7 @@ function JobDetails({ job, onClose }: { job: Job; onClose: () => void }) {
 export function DiscoverScreen({ userId, preferences, preferencesLoading = false, onProfilePress }: DiscoverScreenProps) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [recommendationStatus, setRecommendationStatus] = useState<RecommendationGenerationStatus>(null);
+  const [failedSources, setFailedSources] = useState<string[]>([]);
   const [recommendationsLoading, setRecommendationsLoading] = useState(true);
   const [recommendationsError, setRecommendationsError] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState(false);
@@ -117,6 +118,7 @@ export function DiscoverScreen({ userId, preferences, preferencesLoading = false
         setHasMore(result.hasMore);
         setLoadMoreError(false);
         setRecommendationStatus(result.status);
+        setFailedSources(result.failedSources);
         setRecommendationsError(false);
         if (result.status === 'queued' || result.status === 'processing') {
           timeout = setTimeout(() => { void loadRecommendations(); }, 4000);
@@ -156,6 +158,7 @@ export function DiscoverScreen({ userId, preferences, preferencesLoading = false
       setNextOffset(result.nextOffset);
       setHasMore(result.hasMore);
       setRecommendationStatus(result.status);
+      setFailedSources(result.failedSources);
     } catch {
       if (isMounted.current) setLoadMoreError(true);
     } finally {
@@ -224,6 +227,8 @@ export function DiscoverScreen({ userId, preferences, preferencesLoading = false
       {preferencesLoading || recommendationsLoading ? <View style={styles.state}><ActivityIndicator color={colors.primary} /><Text style={styles.stateText}>Loading your personalized recommendations...</Text></View> : null}
       {!preferencesLoading && !recommendationsLoading && recommendationsError ? <View style={styles.state}><Text style={styles.stateText}>We could not load your recommendations. Please try again later.</Text></View> : null}
       {!preferencesLoading && !recommendationsLoading && !recommendationsError && (recommendationStatus === 'queued' || recommendationStatus === 'processing') ? <View style={styles.state}><Text style={styles.stateText}>{recommendationStatusText(recommendationStatus)}</Text></View> : null}
+      {!preferencesLoading && !recommendationsLoading && !recommendationsError && recommendationStatus === 'failed' && jobs.length > 0 ? <View style={styles.state}><Text style={styles.stateText}>The refresh failed. Your previous recommendations are still shown; try Refresh again.</Text></View> : null}
+      {!preferencesLoading && !recommendationsLoading && !recommendationsError && failedSources.length > 0 ? <View style={styles.state}><Text style={styles.stateText}>Some job sources did not respond. Results may be incomplete, and older matching results were retained.</Text></View> : null}
       {!preferencesLoading && !recommendationsLoading && !recommendationsError && !jobs.length && recommendationStatus !== 'queued' && recommendationStatus !== 'processing' ? <View style={styles.state}><Text style={styles.stateText}>{recommendationStatusText(recommendationStatus)}</Text></View> : null}
       {!preferencesLoading && visibleJobs.map((job) => <Pressable key={job.id} onPress={() => setSelectedJob(job)} style={styles.jobCard}>
         <View style={styles.companyMark}><Text style={styles.companyInitial}>{job.companyName?.[0] ?? 'J'}</Text></View>

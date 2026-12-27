@@ -49,7 +49,7 @@ export function ProfileScreen({ user, profile, isLoading, error, onClose, onProf
     setIsRefreshingRecommendations(true);
     try {
       await onRefreshRecommendations();
-      Alert.alert('Refresh queued', 'Your personalized job recommendations are being refreshed.');
+      Alert.alert('Refresh requested', 'Your personalized recommendations will update when generation completes.');
     } catch (refreshError) {
       Alert.alert(
         'Unable to refresh recommendations',
@@ -88,11 +88,17 @@ export function ProfileScreen({ user, profile, isLoading, error, onClose, onProf
         experienceLevel: preferences.experienceLevel.trim(),
         employmentType: preferences.employmentType?.trim() || undefined,
       };
-      await saveCandidatePreferences(user.id, savedPreferences);
+      const refreshStatus = await saveCandidatePreferences(user.id, savedPreferences, profile?.preferences);
       setPreferences(savedPreferences);
       onPreferencesUpdated?.(savedPreferences);
       setIsEditingPreferences(false);
-      Alert.alert('Preferences saved', 'Your career preferences were saved successfully.');
+      const refreshMessage = {
+        not_requested: 'Your preferences were saved. Changes to matching fields automatically refresh recommendations.',
+        requested: 'Your employment type changed, and a recommendation refresh was requested.',
+        not_ready: 'Complete your job preferences and review resume skills before recommendations can be generated.',
+        failed: 'Your preferences were saved, but we could not confirm the refresh. Use Refresh to try again.',
+      }[refreshStatus];
+      Alert.alert('Preferences saved', refreshMessage);
     } catch (saveError) {
       if (__DEV__) console.error('Unable to save candidate preferences.', saveError);
       Alert.alert('Unable to save preferences', 'Please try again.');

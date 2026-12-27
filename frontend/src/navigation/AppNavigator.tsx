@@ -10,6 +10,8 @@ import { DiscoverScreen } from '../screens/DiscoverScreen';
 import { HomeScreen } from '../screens/HomeScreen';
 import { LoginScreen } from '../screens/LoginScreen';
 import { ProfileScreen } from '../screens/ProfileScreen';
+import { PracticeScreen } from '../screens/PracticeScreen';
+import { CareerHubScreen } from '../screens/CareerHubScreen';
 import { RoadmapScreen } from '../screens/RoadmapScreen';
 import { SignupScreen } from '../screens/SignupScreen';
 import { VerifyEmailScreen } from '../screens/VerifyEmailScreen';
@@ -208,7 +210,11 @@ export default function AppNavigator() {
             onProfilePress={() => setActiveTab('Profile')}
           />
         ) : null}
-        {activeTab === 'Roadmap' ? <RoadmapScreen /> : null}
+        {activeTab === 'Practice' ? <PracticeScreen userId={user.id} /> : null}
+        {activeTab === 'Career Hub' ? <CareerHubScreen userId={user.id} /> : null}
+        {activeTab === 'Roadmap' ? (
+          <RoadmapScreen userId={user.id} />
+        ) : null}
         {activeTab === 'Profile' ? (
           <ProfileScreen
             key={user.id}
