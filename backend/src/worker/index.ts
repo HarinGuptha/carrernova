@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { RecommendationProcessingWorker } from './recommendationWorker';
 import { ResumeProcessingWorker } from './resumeWorker';
+import { LearningProcessingWorker } from './learningWorker';
 
 const supabaseRequestTimeoutMs = 120_000;
 
@@ -39,16 +40,18 @@ async function main() {
     requiredEnvironmentValue('OPENROUTER_API_KEY'),
   );
   const recommendationWorker = new RecommendationProcessingWorker(supabase);
+  const learningWorker = new LearningProcessingWorker(supabase);
   const heartbeat = setInterval(() => {
-    console.info('[CareerNovaWorker] Process is running; polling resume and recommendation queues.');
+    console.info('[CareerNovaWorker] Process is running; polling resume, recommendation, and learning queues.');
   }, 30_000);
   heartbeat.unref();
 
-  console.info('[CareerNovaWorker] Started. Polling resume and recommendation queues; idle is normal.');
+  console.info('[CareerNovaWorker] Started. Polling resume, recommendation, and learning queues; idle is normal.');
   try {
     await Promise.all([
       worker.run(),
       recommendationWorker.run(),
+      learningWorker.run(),
     ]);
   } finally {
     clearInterval(heartbeat);

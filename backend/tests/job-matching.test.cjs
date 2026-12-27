@@ -78,6 +78,16 @@ test('excludes jobs when the selected work mode is not stated by the provider', 
   assert.equal(scoreJob(unknownWorkMode, candidate), null);
 });
 
+test('excludes jobs that do not match the saved employment type', () => {
+  const internshipCandidate = {
+    ...candidate,
+    preferences: { ...candidate.preferences, employmentType: 'Internship' },
+  };
+
+  assert.equal(scoreJob(job({ employmentType: 'full-time' }), internshipCandidate), null);
+  assert.ok(scoreJob(job({ employmentType: 'Internship' }), internshipCandidate));
+});
+
 test('keeps verified location, work-mode, and experience matches eligible', () => {
   assert.ok(scoreJob(job(), candidate));
 });

@@ -17,7 +17,8 @@ let queriedUserIds: string[];
 let queryRanges: number[][];
 let recommendationRows: unknown[];
 let recommendationCount: number;
-let generationStatus: string | null;
+let activeGenerationStatus: { status: string; result: unknown } | null;
+let latestGenerationStatus: { status: string; result: unknown } | null;
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -51,14 +52,19 @@ beforeEach(() => {
       isActive: true,
     },
   }];
-  generationStatus = 'completed';
+  activeGenerationStatus = null;
+  latestGenerationStatus = { status: 'completed', result: null };
 
   const tableQuery = (table: string) => {
     const query: Record<string, jest.Mock> = {};
-    for (const method of ['select', 'eq', 'order']) {
+    let activeStatusQuery = false;
+    for (const method of ['select', 'eq', 'order', 'in']) {
       query[method] = jest.fn((...args: unknown[]) => {
         if (method === 'eq' && args[0] === 'user_id' && typeof args[1] === 'string') {
           queriedUserIds.push(args[1]);
+        }
+        if (method === 'in' && table === 'processing_jobs' && args[0] === 'status') {
+          activeStatusQuery = true;
         }
         return query;
       });
@@ -75,7 +81,7 @@ beforeEach(() => {
       return { data: recommendationRows, error: null, count: recommendationCount };
     });
     query.maybeSingle = jest.fn(async () => ({
-      data: generationStatus ? { status: generationStatus } : null,
+      data: activeStatusQuery ? activeGenerationStatus : latestGenerationStatus,
       error: null,
     }));
     return query;
@@ -102,9 +108,10 @@ describe('Supabase personalized recommendations', () => {
   test('reads a bounded, authenticated user-only result and maps its saved job snapshot', async () => {
     const result = await getPersonalizedJobsForUser(userId);
 
-    expect(queriedUserIds).toEqual([userId, userId]);
+    expect(queriedUserIds).toEqual([userId, userId, userId]);
     expect(queryRanges).toEqual([[0, 19]]);
     expect(result.status).toBe('completed');
+    expect(result.failedSources).toEqual([]);
     expect(result.jobs).toHaveLength(1);
     expect(result.hasMore).toBe(false);
     expect(result.nextOffset).toBe(1);
@@ -140,6 +147,20 @@ describe('Supabase personalized recommendations', () => {
     expect(result.jobs).toHaveLength(20);
     expect(result.hasMore).toBe(true);
     expect(result.nextOffset).toBe(40);
+  });
+
+  test('prefers an active refresh over a newer terminal row and surfaces partial failures', async () => {
+    activeGenerationStatus = { status: 'queued', result: null };
+    latestGenerationStatus = { status: 'completed', result: { failed_sources: ['greenhouse:acme'] } };
+
+    const activeResult = await getPersonalizedJobsForUser(userId);
+    expect(activeResult.status).toBe('queued');
+    expect(activeResult.failedSources).toEqual([]);
+
+    activeGenerationStatus = null;
+    const partialResult = await getPersonalizedJobsForUser(userId);
+    expect(partialResult.status).toBe('completed');
+    expect(partialResult.failedSources).toEqual(['greenhouse:acme']);
   });
 
   test('rejects invalid recommendation page offsets before querying', async () => {

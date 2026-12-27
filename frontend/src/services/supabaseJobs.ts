@@ -8,6 +8,7 @@ export type RecommendationGenerationStatus = 'queued' | 'processing' | 'complete
 export type PersonalizedJobsResult = {
   jobs: Job[];
   status: RecommendationGenerationStatus;
+  failedSources: string[];
   hasMore: boolean;
   nextOffset: number;
 };
@@ -102,12 +103,48 @@ function statusValue(value: unknown): RecommendationGenerationStatus {
   return null;
 }
 
+function statusFailedSources(value: unknown) {
+  if (!isRecord(value) || !isRecord(value.result)) return [];
+  return stringList(value.result.failed_sources);
+}
+
 async function assertCurrentUser(userId: string) {
   const { data, error } = await getSupabaseClient().auth.getSession();
   if (error) throw new Error('Unable to verify the current Supabase session.');
   if (!userId || data.session?.user.id !== userId) {
     throw new Error('Recommendations are available only to the signed-in user.');
   }
+}
+
+async function getRecommendationStatus(client: ReturnType<typeof getSupabaseClient>, userId: string) {
+  const activeResult = await client
+    .from('processing_jobs')
+    .select('status, result, updated_at')
+    .eq('user_id', userId)
+    .eq('job_type', 'recommendation_generation')
+    .in('status', ['queued', 'processing'])
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (activeResult.error) {
+    throw new Error('Unable to load personalized recommendation status.');
+  }
+  if (isRecord(activeResult.data)) return activeResult.data;
+
+  const latestResult = await client
+    .from('processing_jobs')
+    .select('status, result, updated_at')
+    .eq('user_id', userId)
+    .eq('job_type', 'recommendation_generation')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (latestResult.error) {
+    throw new Error('Unable to load personalized recommendation status.');
+  }
+  return isRecord(latestResult.data) ? latestResult.data : null;
 }
 
 export async function getPersonalizedJobsForUser(
@@ -121,7 +158,7 @@ export async function getPersonalizedJobsForUser(
   const client = getSupabaseClient();
   await assertCurrentUser(userId);
 
-  const [recommendationsResult, statusResult] = await Promise.all([
+  const [recommendationsResult, statusRow] = await Promise.all([
     client
       .from('job_recommendations')
       .select(
@@ -132,17 +169,10 @@ export async function getPersonalizedJobsForUser(
       .order('generated_at', { ascending: false })
       .order('job_id', { ascending: true })
       .range(offset, offset + RECOMMENDATION_PAGE_SIZE - 1),
-    client
-      .from('processing_jobs')
-      .select('status')
-      .eq('user_id', userId)
-      .eq('job_type', 'recommendation_generation')
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle(),
+    getRecommendationStatus(client, userId),
   ]);
 
-  if (recommendationsResult.error || statusResult.error) {
+  if (recommendationsResult.error) {
     throw new Error('Unable to load personalized recommendations.');
   }
 
@@ -150,11 +180,11 @@ export async function getPersonalizedJobsForUser(
   const jobs = rows
     .map(recommendationFromRow)
     .filter((job): job is Job => job !== null);
-  const statusRow = isRecord(statusResult.data) ? statusResult.data : null;
 
   return {
     jobs,
     status: statusValue(statusRow?.status),
+    failedSources: statusFailedSources(statusRow),
     hasMore: recommendationsResult.count === null
       ? rows.length === RECOMMENDATION_PAGE_SIZE
       : offset + rows.length < recommendationsResult.count,

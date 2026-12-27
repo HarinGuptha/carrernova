@@ -79,6 +79,21 @@ function preferredWorkModes(value: string) {
   });
 }
 
+function canonicalEmploymentType(value: string) {
+  const normalized = normalize(value).replace(/[-_]/g, ' ');
+  if (/\bintern(ship)?\b/.test(normalized)) return 'internship';
+  if (/\bpart\s*time\b/.test(normalized)) return 'part-time';
+  if (/\bcontract(?:or)?\b|\bfixed\s*term\b/.test(normalized)) return 'contract';
+  if (/\bfull\s*time\b|\bpermanent\b/.test(normalized)) return 'full-time';
+  return normalized;
+}
+
+function preferredEmploymentTypes(value: string) {
+  const normalized = normalize(value);
+  if (!normalized || normalized === 'any' || normalized === 'flexible') return [];
+  return normalized.split(/[,/&]| or /i).map(canonicalEmploymentType).filter(Boolean);
+}
+
 function preferenceExperience(value: string) {
   const normalized = normalize(value);
   if (normalized.includes('student') || normalized.includes('no experience') || normalized.includes('fresher')) {
@@ -121,6 +136,8 @@ export function matchesSavedPreferences(job: Job, preferences?: CandidatePrefere
   const modes = preferredWorkModes(preferences.workMode);
   const jobMode = normalize(job.workMode).replace('on-site', 'onsite');
   if (modes.length && !modes.includes(jobMode)) return false;
+  const employmentTypes = preferredEmploymentTypes(preferences.employmentType ?? '');
+  if (employmentTypes.length && !employmentTypes.includes(canonicalEmploymentType(job.employmentType))) return false;
   if (!matchesLocation(job, preferences)) return false;
 
   const experience = preferenceExperience(preferences.experienceLevel);

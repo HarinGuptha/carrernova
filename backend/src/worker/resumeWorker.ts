@@ -10,6 +10,11 @@ import {
   extractResumeText,
   type ExtractedProfile,
 } from '../services/resumeParser';
+import {
+  QueuePollingError,
+  queuePollingLogDetails,
+  queuePollingRetryDelay,
+} from './workerDiagnostics';
 
 const resumeBucket = 'resumes';
 const maxResumeBytes = 10 * 1024 * 1024;
@@ -164,17 +169,18 @@ export class ResumeProcessingWorker {
   }
 
   async run(signal?: AbortSignal): Promise<void> {
+    let consecutiveFailures = 0;
     while (!signal?.aborted) {
       try {
         const claimed = await this.processNext();
+        consecutiveFailures = 0;
         if (!claimed) {
           await this.dependencies.sleep(this.pollIntervalMs);
         }
-      } catch {
-        this.dependencies.logger.error('[ResumeWorker] Queue polling failed.', {
-          errorCode: 'queue_poll_failed',
-        });
-        await this.dependencies.sleep(this.pollIntervalMs);
+      } catch (error) {
+        consecutiveFailures += 1;
+        this.dependencies.logger.error('[ResumeWorker] Queue polling failed.', queuePollingLogDetails(error));
+        await this.dependencies.sleep(queuePollingRetryDelay(this.pollIntervalMs, consecutiveFailures));
       }
     }
   }
@@ -182,7 +188,7 @@ export class ResumeProcessingWorker {
   async processNext(): Promise<boolean> {
     const { data, error } = await this.client.rpc('claim_resume_processing_job');
     if (error) {
-      throw new Error('Unable to claim a resume processing job.');
+      throw new QueuePollingError('Unable to claim a resume processing job.', error);
     }
     if (!Array.isArray(data) || data.length === 0) {
       return false;

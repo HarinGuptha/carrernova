@@ -16,7 +16,7 @@
 | Private PDF/DOCX upload, metadata, extraction queue, and reviewed-profile flow | Implemented locally; hosted Storage isolation and live AI processing unverified |
 | OpenRouter extraction and deterministic local fallback | Implemented locally; live provider behavior unverified |
 | Job-source adapters, normalization, eligibility, and rule-based ranking | Implemented locally; live provider availability and result quality unverified |
-| Personalized recommendation queue, worker, per-user snapshots, and Discover paging | Implemented locally; hosted queue/RLS/concurrency and web/native flows unverified |
+| Personalized recommendation queue, automatic preference refresh, per-user snapshot replacement, and Discover paging | Implemented locally; hosted queue/RLS/concurrency and web/native flows unverified |
 | Supabase SQL/Storage policy tests | Present; not equivalent to hosted validation |
 | Worker hosting, monitoring, backups, and alerting | Not configured |
 

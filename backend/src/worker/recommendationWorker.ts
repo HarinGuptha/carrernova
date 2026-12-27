@@ -3,6 +3,11 @@ import { buildPersonalizedRecommendations, type CandidateData } from '../jobs/ma
 import { fetchConfiguredJobs } from '../jobs/ingest';
 import type { Job } from '../jobs/types';
 import type { IndiaSearchCriteria } from '../jobs/jobsforceindia';
+import {
+  QueuePollingError,
+  queuePollingLogDetails,
+  queuePollingRetryDelay,
+} from './workerDiagnostics';
 
 const maxAttempts = 5;
 
@@ -15,6 +20,11 @@ type RecommendationJob = {
 
 type RecommendationBuild = ReturnType<typeof buildPersonalizedRecommendations>;
 type JobFetchResult = Awaited<ReturnType<typeof fetchConfiguredJobs>>;
+type GeneratedRecommendations = {
+  recommendations: RecommendationBuild['recommendations'];
+  failedSources: string[];
+  removeStale: boolean;
+};
 
 type WorkerDependencies = {
   fetchJobs: (criteria?: IndiaSearchCriteria) => Promise<JobFetchResult>;
@@ -85,6 +95,7 @@ function candidateFromProfile(value: unknown): CandidateData | null {
       employmentType: stringValue(preferences.employmentType),
       locationDetails: {
         city: stringValue(locationDetails.city),
+        state: stringValue(locationDetails.state),
         country: stringValue(locationDetails.country),
         countryCode: stringValue(locationDetails.countryCode),
       },
@@ -131,10 +142,18 @@ function indiaCriteria(candidate: CandidateData): IndiaSearchCriteria {
     countryCode: preferences.locationDetails?.countryCode,
     country: preferences.locationDetails?.country,
     city: preferences.locationDetails?.city,
+    state: preferences.locationDetails?.state,
     targetRole: preferences.targetRole,
     domain: preferences.domain,
+    workMode: preferences.workMode,
+    employmentType: preferences.employmentType,
+    experienceLevel: preferences.experienceLevel,
     skills: candidate.reviewedProfile?.skills,
   };
+}
+
+function sameCandidate(left: CandidateData, right: CandidateData) {
+  return JSON.stringify(left) === JSON.stringify(right);
 }
 
 export class RecommendationProcessingWorker {
@@ -155,17 +174,18 @@ export class RecommendationProcessingWorker {
   }
 
   async run(signal?: AbortSignal): Promise<void> {
+    let consecutiveFailures = 0;
     while (!signal?.aborted) {
       try {
         const claimed = await this.processNext();
+        consecutiveFailures = 0;
         if (!claimed) {
           await this.dependencies.sleep(this.pollIntervalMs);
         }
-      } catch {
-        this.dependencies.logger.error('[RecommendationWorker] Queue polling failed.', {
-          errorCode: 'queue_poll_failed',
-        });
-        await this.dependencies.sleep(this.pollIntervalMs);
+      } catch (error) {
+        consecutiveFailures += 1;
+        this.dependencies.logger.error('[RecommendationWorker] Queue polling failed.', queuePollingLogDetails(error));
+        await this.dependencies.sleep(queuePollingRetryDelay(this.pollIntervalMs, consecutiveFailures));
       }
     }
   }
@@ -173,7 +193,7 @@ export class RecommendationProcessingWorker {
   async processNext(): Promise<boolean> {
     const { data, error } = await this.client.rpc('claim_recommendation_generation_job');
     if (error) {
-      throw new Error('Unable to claim a recommendation job.');
+      throw new QueuePollingError('Unable to claim a recommendation job.', error);
     }
     if (!Array.isArray(data) || data.length === 0) {
       return false;
@@ -183,56 +203,78 @@ export class RecommendationProcessingWorker {
     return true;
   }
 
+  private async loadCandidate(userId: string): Promise<CandidateData> {
+    const { data: profile, error } = await this.client
+      .from('profiles')
+      .select('preferences, reviewed_profile')
+      .eq('id', userId)
+      .maybeSingle();
+
+    if (error) {
+      throw new RecommendationProcessingError('profile_load_failed');
+    }
+    if (!profile) {
+      throw new RecommendationProcessingError('profile_not_found');
+    }
+
+    const candidate = candidateFromProfile(profile);
+    if (!candidate) {
+      throw new RecommendationProcessingError('profile_invalid');
+    }
+    return candidate;
+  }
+
+  private async generateRecommendations(
+    candidate: CandidateData,
+    job: RecommendationJob,
+  ): Promise<GeneratedRecommendations> {
+    if (!canGenerate(candidate)) {
+      return { recommendations: [], failedSources: [], removeStale: true };
+    }
+
+    const { jobs, failures, successfulSources } = await this.dependencies.fetchJobs(indiaCriteria(candidate));
+    if (!successfulSources.length) {
+      throw new RecommendationProcessingError('all_job_sources_failed');
+    }
+
+    const result = this.dependencies.buildRecommendations(candidate, jobs);
+    const recommendations = result.recommendations;
+    const eligibleBeforeScoreThreshold = [...result.sourceEligible.values()]
+      .reduce((total, count) => total + count, 0);
+    this.dependencies.logger.info('[RecommendationWorker] Match diagnostics.', {
+      jobId: job.job_id,
+      jobsFetched: jobs.length,
+      locationRejected: result.diagnostics.locationRejected,
+      locationEligible: result.diagnostics.locationEligible,
+      workModeRejected: result.diagnostics.workModeRejected,
+      workModeEligible: result.diagnostics.workModeEligible,
+      roleDomainRejected: result.diagnostics.roleDomainRejected,
+      experienceRejected: result.diagnostics.experienceRejected,
+      eligibleBeforeScoreThreshold,
+      scoreThresholdPassed: result.scoredRecommendationCount,
+      recommendationCount: recommendations.length,
+    });
+
+    return {
+      recommendations,
+      failedSources: failures,
+      removeStale: failures.length === 0,
+    };
+  }
+
   private async processJob(job: RecommendationJob) {
     try {
-      const { data: profile, error: profileError } = await this.client
-        .from('profiles')
-        .select('preferences, reviewed_profile')
-        .eq('id', job.user_id)
-        .maybeSingle();
+      let candidate = await this.loadCandidate(job.user_id);
+      let generated = await this.generateRecommendations(candidate, job);
+      const latestCandidate = await this.loadCandidate(job.user_id);
 
-      if (profileError) {
-        throw new RecommendationProcessingError('profile_load_failed');
-      }
-      if (!profile) {
-        throw new RecommendationProcessingError('profile_not_found');
-      }
-
-      const candidate = candidateFromProfile(profile);
-      if (!candidate) {
-        throw new RecommendationProcessingError('profile_invalid');
-      }
-
-      let recommendations: RecommendationBuild['recommendations'] = [];
-      let failedSources: string[] = [];
-      let removeStale = true;
-
-      if (canGenerate(candidate)) {
-        const { jobs, failures, successfulSources } = await this.dependencies.fetchJobs(indiaCriteria(candidate));
-        if (!successfulSources.length) {
-          throw new RecommendationProcessingError('all_job_sources_failed');
+      if (!sameCandidate(candidate, latestCandidate)) {
+        candidate = latestCandidate;
+        generated = await this.generateRecommendations(candidate, job);
+        const verifiedCandidate = await this.loadCandidate(job.user_id);
+        if (!sameCandidate(candidate, verifiedCandidate)) {
+          throw new RecommendationProcessingError('profile_changed_during_generation');
         }
-
-        const result = this.dependencies.buildRecommendations(candidate, jobs);
-        recommendations = result.recommendations;
-        failedSources = failures;
-        removeStale = failures.length === 0;
-
-        const eligibleBeforeScoreThreshold = [...result.sourceEligible.values()]
-          .reduce((total, count) => total + count, 0);
-        this.dependencies.logger.info('[RecommendationWorker] Match diagnostics.', {
-          jobId: job.job_id,
-          jobsFetched: jobs.length,
-          locationRejected: result.diagnostics.locationRejected,
-          locationEligible: result.diagnostics.locationEligible,
-          workModeRejected: result.diagnostics.workModeRejected,
-          workModeEligible: result.diagnostics.workModeEligible,
-          roleDomainRejected: result.diagnostics.roleDomainRejected,
-          experienceRejected: result.diagnostics.experienceRejected,
-          eligibleBeforeScoreThreshold,
-          scoreThresholdPassed: result.scoredRecommendationCount,
-          recommendationCount: recommendations.length,
-        });
       }
 
       const { error: completionError } = await this.client.rpc(
@@ -240,9 +282,9 @@ export class RecommendationProcessingWorker {
         {
           p_job_id: job.job_id,
           p_locked_at: job.locked_at,
-          p_recommendations: recommendations.map(recommendationPayload),
-          p_remove_stale: removeStale,
-          p_failed_sources: failedSources,
+          p_recommendations: generated.recommendations.map(recommendationPayload),
+          p_remove_stale: generated.removeStale,
+          p_failed_sources: generated.failedSources,
         },
       );
       if (completionError) {
@@ -251,8 +293,8 @@ export class RecommendationProcessingWorker {
 
       this.dependencies.logger.info('[RecommendationWorker] Generation completed.', {
         jobId: job.job_id,
-        recommendationCount: recommendations.length,
-        failedSourceCount: failedSources.length,
+        recommendationCount: generated.recommendations.length,
+        failedSourceCount: generated.failedSources.length,
       });
     } catch (error) {
       const errorCode = error instanceof RecommendationProcessingError

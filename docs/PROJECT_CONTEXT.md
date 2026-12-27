@@ -20,14 +20,14 @@ Supabase is the sole active backend. No Firebase runtime, dual-backend mode, ide
 `frontend/src/navigation/AppNavigator.tsx` observes Supabase Auth, handles email verification and OAuth callbacks, loads the current profile, and selects Home, Discover, Roadmap, or Profile. Services in `frontend/src/services/` handle authentication, profile recovery, private resume upload/review, recommendation reads/refresh, and location lookup.
 
 - **Auth:** email/password, email verification, Google/GitHub OAuth through Supabase PKCE, persisted sessions, and sign-out.
-- **Profile:** reads/updates the authenticated user's display name and job preferences; missing profiles can be recovered through `ensure_current_profile()`.
+- **Profile:** reads/updates the authenticated user's display name and job preferences; matching preference changes enqueue recommendation work through the existing profile trigger. Saving an employment-type-only change also calls the existing identity-bound refresh RPC because the current trigger fingerprint does not include that preference. Missing profiles can be recovered through `ensure_current_profile()`.
 - **Resume:** validates PDF/DOCX and a 10 MiB limit, creates owner-bound metadata, uploads to private Storage, then queues extraction. The user can review/edit extraction results.
 - **Discover:** reads only the current user's recommendation snapshots in 20-row pages, polls while work is pending, and supports search, filters, sorting, details, and application links.
 - **Home/Roadmap:** currently use local mock/static data; task progress is not persisted.
 
 ## Backend and database
 
-`backend/src/worker/index.ts` starts `ResumeProcessingWorker` and `RecommendationProcessingWorker`. Both poll Supabase queues. The resume worker downloads private objects, parses PDF/DOCX, validates extracted text, calls OpenRouter, and saves machine-extracted fields separately from reviewed fields. The recommendation worker fetches and normalizes provider listings, applies hard eligibility and rule-based weighted ranking, then persists per-user job snapshots. Queue claims use leases, idempotency, bounded retries, and stale-claim fencing.
+`backend/src/worker/index.ts` starts `ResumeProcessingWorker` and `RecommendationProcessingWorker`. Both poll Supabase queues. The resume worker downloads private objects, parses PDF/DOCX, validates extracted text, calls OpenRouter, and saves machine-extracted fields separately from reviewed fields. The recommendation worker reads the latest saved profile, fetches and normalizes provider listings, applies hard eligibility and rule-based weighted ranking, then atomically upserts that user's snapshots and removes stale ones after a complete source fetch. If sources partially fail, existing snapshots are retained and Discover reports incomplete results. The worker rechecks the profile after fetching and refetches if preferences changed during the request. Queue claims use leases, idempotency, bounded retries, and stale-claim fencing.
 
 The schema and access controls are in `supabase/migrations/`:
 

@@ -1,7 +1,8 @@
 import { beforeEach, describe, expect, jest, test } from '@jest/globals';
 import type { User } from '@supabase/supabase-js';
 import { getSupabaseClient } from '../../config/supabase';
-import { getUserProfile } from '../supabaseProfile';
+import { getUserProfile, saveCandidatePreferences } from '../supabaseProfile';
+import type { CandidatePreferences } from '../../types/profile';
 
 jest.mock('../../config/supabase', () => ({
   getSupabaseClient: jest.fn(),
@@ -25,6 +26,7 @@ beforeEach(() => {
     .mockResolvedValue({ data: user.id, error: null });
 
   const query = {
+    update: jest.fn(() => query),
     select: jest.fn(() => query),
     eq: jest.fn(() => query),
     maybeSingle: jest.fn(async () => profileResponses.shift()),
@@ -38,6 +40,48 @@ beforeEach(() => {
 });
 
 describe('Supabase profiles', () => {
+  const previousPreferences: CandidatePreferences = {
+    targetRole: 'Developer',
+    domain: 'Technology',
+    dreamCompany: '',
+    location: 'Japan',
+    workMode: 'Remote',
+    experienceLevel: '0–2 years',
+    employmentType: 'Full-time',
+  };
+
+  test('does not make a duplicate refresh request when employment type is unchanged', async () => {
+    profileResponses = [{ data: { id: user.id }, error: null }];
+
+    await expect(saveCandidatePreferences(user.id, previousPreferences, previousPreferences))
+      .resolves.toBe('not_requested');
+    expect(rpc).not.toHaveBeenCalled();
+  });
+
+  test('queues a refresh when employment type changes outside the database trigger inputs', async () => {
+    profileResponses = [{ data: { id: user.id }, error: null }];
+    rpc.mockResolvedValue({ data: '20000000-0000-0000-0000-000000000801', error: null });
+    const updatedPreferences = { ...previousPreferences, employmentType: 'Internship' };
+
+    await expect(saveCandidatePreferences(user.id, updatedPreferences, previousPreferences))
+      .resolves.toBe('requested');
+    expect(rpc).toHaveBeenCalledWith('request_personalized_recommendations');
+  });
+
+  test('reports when saved preferences are not ready for recommendations', async () => {
+    profileResponses = [{ data: { id: user.id }, error: null }];
+    rpc.mockResolvedValue({
+      data: null,
+      error: Object.assign(new Error('profile incomplete'), { code: '22023' }),
+    });
+
+    await expect(saveCandidatePreferences(
+      user.id,
+      { ...previousPreferences, employmentType: 'Internship' },
+      previousPreferences,
+    )).resolves.toBe('not_ready');
+  });
+
   test('recovers a missing row through the identity-bound RPC and reads the created profile', async () => {
     profileResponses = [
       { data: null, error: null },

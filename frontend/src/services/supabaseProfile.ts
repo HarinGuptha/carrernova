@@ -95,8 +95,15 @@ export async function getUserProfile(user: User): Promise<CandidateProfile | nul
   };
 }
 
-export async function saveCandidatePreferences(userId: string, preferences: CandidatePreferences) {
-  const { data, error } = await getSupabaseClient()
+export type PreferenceRefreshStatus = 'not_requested' | 'requested' | 'not_ready' | 'failed';
+
+export async function saveCandidatePreferences(
+  userId: string,
+  preferences: CandidatePreferences,
+  previousPreferences?: CandidatePreferences,
+): Promise<PreferenceRefreshStatus> {
+  const client = getSupabaseClient();
+  const { data, error } = await client
     .from('profiles')
     .update({ preferences })
     .eq('id', userId)
@@ -108,6 +115,19 @@ export async function saveCandidatePreferences(userId: string, preferences: Cand
   }
   if (!data) {
     throw new Error('The Supabase profile could not be found for this account.');
+  }
+
+  const previousEmploymentType = previousPreferences?.employmentType?.trim() ?? '';
+  const savedEmploymentType = preferences.employmentType?.trim() ?? '';
+  if (previousEmploymentType === savedEmploymentType) return 'not_requested';
+
+  try {
+    const { data: jobId, error: refreshError } = await client.rpc('request_personalized_recommendations');
+    if (refreshError?.code === '22023') return 'not_ready';
+    if (refreshError || typeof jobId !== 'string' || !jobId) return 'failed';
+    return 'requested';
+  } catch {
+    return 'failed';
   }
 }
 

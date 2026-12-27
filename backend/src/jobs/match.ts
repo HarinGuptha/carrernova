@@ -18,7 +18,7 @@ export type CandidateData = {
     workMode?: string;
     employmentType?: string;
     experienceLevel?: string;
-    locationDetails?: { country?: string; countryCode?: string; city?: string };
+    locationDetails?: { country?: string; countryCode?: string; city?: string; state?: string };
   };
 };
 
@@ -176,6 +176,21 @@ function preferredWorkModes(value: string) {
   }).filter(Boolean);
 }
 
+function canonicalEmploymentType(value: string) {
+  const normalized = text(value).replace(/[-_]/g, ' ');
+  if (/\bintern(ship)?\b/.test(normalized)) return 'internship';
+  if (/\bpart\s*time\b/.test(normalized)) return 'part-time';
+  if (/\bcontract(?:or)?\b|\bfixed\s*term\b/.test(normalized)) return 'contract';
+  if (/\bfull\s*time\b|\bpermanent\b/.test(normalized)) return 'full-time';
+  return normalized;
+}
+
+function preferredEmploymentTypes(value: string) {
+  const normalized = text(value);
+  if (!normalized || normalized === 'any' || normalized === 'flexible') return [];
+  return normalized.split(/[,/&]| or /i).map(canonicalEmploymentType).filter(Boolean);
+}
+
 function experiencePreferenceBand(value: string) {
   const normalized = text(value).replace(/[–—]/g, '-');
   if (normalized.includes('student') || normalized.includes('no experience') || normalized.includes('fresher')) {
@@ -314,6 +329,11 @@ export function scoreJob(
     return null;
   }
   if (diagnostics) diagnostics.workModeEligible += 1;
+  const employmentTypes = preferredEmploymentTypes(preferences.employmentType ?? '');
+  if (employmentTypes.length && !employmentTypes.includes(canonicalEmploymentType(job.employmentType))) {
+    if (breakdown) breakdown.finalScore = null;
+    return null;
+  }
   if ((targetRole && !roleRelevant || domain && !domainRelevant) && !skillRelevant) {
     if (diagnostics) diagnostics.roleDomainRejected += 1;
     if (breakdown) breakdown.finalScore = null;
